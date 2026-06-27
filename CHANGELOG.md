@@ -1,3 +1,9 @@
+## [2026-06-27] v0.1.1
+- Esc 取消錄音：錄音中按 Esc 可丟棄音訊，不送 Gemini API
+- 靜音保護：RMS 過低時自動略過轉錄，避免 hallucination
+- 語音後處理：prompt 加入語氣詞移除、自我修正偵測、智慧標點
+- 自訂詞典：config.toml 新增 vocabulary 欄位，提升專有名詞辨識準確度
+
 ## [2026-06-27]
 - 初始版本：Rtype macOS 語音輸入工具（Rust）
 - 使用 Gemini API 進行語音轉錄與中文校正
