@@ -5,6 +5,7 @@ mod hotkey;
 mod hud;
 mod inject;
 mod live_stt;
+mod prefs;
 
 use std::time::{Duration, Instant};
 
@@ -62,6 +63,8 @@ enum UserEvent {
     TextReady(String),
     ApiError(String),
     ResetTray,
+    OpenPrefs,
+    ConfigUpdated(config::Config),
 }
 
 struct App {
@@ -73,6 +76,7 @@ struct App {
     rt: tokio::runtime::Runtime,
     tray: Option<TrayIcon>,
     quit_id: MenuId,
+    prefs_id: MenuId,
     proxy: EventLoopProxy<UserEvent>,
     icon_idle: Icon,
     icon_recording: Icon,
@@ -85,9 +89,12 @@ struct App {
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.tray.is_none() {
+            let prefs_item = MenuItem::new("偏好設定…", true, None);
+            self.prefs_id = prefs_item.id().clone();
             let quit_item = MenuItem::new("退出 Rtype", true, None);
             self.quit_id = quit_item.id().clone();
             let menu = Menu::new();
+            let _ = menu.append(&prefs_item);
             let _ = menu.append(&quit_item);
             if let Ok(tray) = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
@@ -245,8 +252,22 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
 
+            UserEvent::OpenPrefs => {
+                use objc2_foundation::MainThreadMarker;
+                if let Some(mtm) = MainThreadMarker::new() {
+                    prefs::open(&self.proxy, &self.config, mtm);
+                }
+            }
+
+            UserEvent::ConfigUpdated(new_cfg) => {
+                self.config = new_cfg;
+                eprintln!("設定已更新並套用");
+            }
+
             UserEvent::MenuEvent(e) => {
-                if e.id == self.quit_id {
+                if e.id == self.prefs_id {
+                    let _ = self.proxy.send_event(UserEvent::OpenPrefs);
+                } else if e.id == self.quit_id {
                     event_loop.exit();
                 }
             }
@@ -380,6 +401,7 @@ fn main() -> anyhow::Result<()> {
         rt: tokio::runtime::Runtime::new()?,
         tray: None,
         quit_id: MenuId::new("placeholder"),
+        prefs_id: MenuId::new("placeholder-prefs"),
         proxy,
         icon_idle,
         icon_recording,
