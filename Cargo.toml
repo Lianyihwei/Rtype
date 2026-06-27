@@ -1,0 +1,58 @@
+[package]
+name = "rtype"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "rtype"
+path = "src/main.rs"
+
+[package.metadata.bundle]
+name = "Rtype"
+identifier = "com.lianyiwei.rtype"
+version = "0.1.0"
+copyright = "Copyright (c) 2026 lianyiwei"
+category = "Utility"
+short_description = "Voice input tool for macOS"
+long_description = "Press and hold a hotkey to record voice, release to transcribe and inject text."
+icon = ["assets/icon_idle.png"]
+resources = []
+
+[dependencies]
+# Audio recording
+cpal = "0.15"
+hound = "3.5"
+
+# Gemini API
+reqwest = { version = "0.12", features = ["json"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+
+# Config
+toml = "0.8"
+
+# Text injection
+arboard = "3"
+enigo = "0.2"
+
+# Global hotkey (CGEventTap, native macOS — replaces rdev)
+
+# Menu bar
+tray-icon = "0.19"
+winit = "0.30"
+softbuffer = "0.4"
+
+# Icon decoding
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+# Error handling
+anyhow = "1"
+# Live transcription HUD
+cosmic-text = "0.19"
+objc2-speech = { version = "0.3", features = ["objc2-avf-audio"] }
+objc2-avf-audio = "0.3"
+objc2-foundation = "0.3"
+block2 = "0.6"
+objc2 = "0.6"

@@ -1,0 +1,13 @@
+/target
+
+# macOS 系統隱藏檔
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# 設定檔含 API Key，不上傳
+config.toml

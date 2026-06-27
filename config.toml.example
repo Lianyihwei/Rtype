@@ -1,0 +1,10 @@
+api_key = "your-gemini-api-key-here"
+hotkey = "RightCmd"
+model = "gemini-3.5-flash"
+
+[prompt]
+system = """
+轉錄這段音訊，語言為繁體中文。
+修正語音口語化錯誤，讓文字讀起來像打字而非說話。
+只輸出轉錄結果，不要加任何解釋或標點之外的內容。
+"""
