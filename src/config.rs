@@ -7,6 +7,8 @@ pub struct Config {
     pub hotkey: String,
     pub model: String,
     pub prompt: Prompt,
+    #[serde(default)]
+    pub vocabulary: Vec<String>,
 }
 
 #[derive(Deserialize, Clone)]

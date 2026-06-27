@@ -57,6 +57,7 @@ enum UserEvent {
     MenuEvent(MenuEvent),
     HotkeyPressed,
     HotkeyReleased,
+    HotkeyCancelled,
     LiveText(String),
     TextReady(String),
     ApiError(String),
@@ -167,7 +168,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
 
                     match rec.finish() {
-                        Ok(wav) => {
+                        Ok(Some(wav)) => {
                             let proxy = self.proxy.clone();
                             let config = self.config.clone();
                             let client = self.http_client.clone();
@@ -183,11 +184,25 @@ impl ApplicationHandler<UserEvent> for App {
                                 }
                             });
                         }
+                        Ok(None) => {
+                            // Silent recording — skip API call
+                            eprintln!("靜音偵測：未偵測到聲音，略過轉錄");
+                            self.finish_hud();
+                        }
                         Err(e) => {
                             eprintln!("錄音完成失敗: {}", e);
                             self.finish_hud();
                         }
                     }
+                }
+            }
+
+            UserEvent::HotkeyCancelled => {
+                if let Some(_rec) = self.recording.take() {
+                    if let Some(stt) = &self.live_stt {
+                        stt.end_session();
+                    }
+                    self.finish_hud();
                 }
             }
 
@@ -345,13 +360,13 @@ fn main() -> anyhow::Result<()> {
     }));
 
     let proxy_hk = proxy.clone();
-    hotkey::start_listener(config.hotkey.clone(), move |pressed| {
-        let event = if pressed {
-            UserEvent::HotkeyPressed
-        } else {
-            UserEvent::HotkeyReleased
+    hotkey::start_listener(config.hotkey.clone(), move |event| {
+        let user_event = match event {
+            hotkey::HotkeyEvent::Pressed => UserEvent::HotkeyPressed,
+            hotkey::HotkeyEvent::Released => UserEvent::HotkeyReleased,
+            hotkey::HotkeyEvent::Cancelled => UserEvent::HotkeyCancelled,
         };
-        let _ = proxy_hk.send_event(event);
+        let _ = proxy_hk.send_event(user_event);
     });
 
     let icon_idle = load_icon(include_bytes!("../assets/icon_idle.png"));

@@ -1,6 +1,12 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub enum HotkeyEvent {
+    Pressed,
+    Released,
+    Cancelled,
+}
+
 // CGEventType
 const EVENT_FLAGS_CHANGED: u32 = 12;
 const EVENT_KEY_DOWN: u32 = 10;
@@ -60,7 +66,7 @@ struct Ctx {
     is_held: AtomicBool,
     // Stored so tap_callback can re-enable if system disables the tap
     tap: CFMachPortRef,
-    callback: Box<dyn Fn(bool) + Send + Sync>,
+    callback: Box<dyn Fn(HotkeyEvent) + Send + Sync>,
 }
 
 // CFMachPortRef is an opaque pointer — safe to send across threads
@@ -91,6 +97,14 @@ unsafe extern "C" fn tap_callback(
 
     let keycode = CGEventGetIntegerValueField(event, FIELD_KEYCODE);
 
+    // Esc (keycode 53) during recording → cancel without transcribing
+    if event_type == EVENT_KEY_DOWN && keycode == 53 {
+        if ctx.is_held.swap(false, Ordering::SeqCst) {
+            (ctx.callback)(HotkeyEvent::Cancelled);
+        }
+        return event;
+    }
+
     let pressed = match ctx.key {
         KeyKind::Modifier { keycode: kc } => {
             if keycode != kc || event_type != EVENT_FLAGS_CHANGED {
@@ -114,15 +128,15 @@ unsafe extern "C" fn tap_callback(
 
     let was_held = ctx.is_held.swap(pressed, Ordering::SeqCst);
     if pressed && !was_held {
-        (ctx.callback)(true);
+        (ctx.callback)(HotkeyEvent::Pressed);
     } else if !pressed && was_held {
-        (ctx.callback)(false);
+        (ctx.callback)(HotkeyEvent::Released);
     }
 
     event
 }
 
-pub fn start_listener(hotkey: String, on_event: impl Fn(bool) + Send + Sync + 'static) {
+pub fn start_listener(hotkey: String, on_event: impl Fn(HotkeyEvent) + Send + Sync + 'static) {
     let key = parse_key(&hotkey);
 
     std::thread::Builder::new()

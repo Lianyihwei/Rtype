@@ -6,7 +6,7 @@ APP="target/release/bundle/osx/Rtype.app"
 PLIST="$APP/Contents/Info.plist"
 
 echo "==> cargo bundle --release"
-cargo bundle --release
+~/.cargo/bin/cargo bundle --release
 
 echo "==> Patching Info.plist"
 /usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" "$PLIST" 2>/dev/null || \

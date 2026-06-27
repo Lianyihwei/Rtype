@@ -10,10 +10,18 @@ pub async fn transcribe(
 ) -> anyhow::Result<String> {
     let audio_b64 = general_purpose::STANDARD.encode(wav_bytes);
 
+    let mut prompt_text = config.prompt.system.clone();
+    if !config.vocabulary.is_empty() {
+        prompt_text.push_str(&format!(
+            "\n\n以下是可能出現的專有名詞，請優先使用這些拼法：{}",
+            config.vocabulary.join("、")
+        ));
+    }
+
     let body = json!({
         "contents": [{
             "parts": [
-                { "text": config.prompt.system },
+                { "text": prompt_text },
                 { "inline_data": { "mime_type": "audio/wav", "data": audio_b64 } }
             ]
         }]

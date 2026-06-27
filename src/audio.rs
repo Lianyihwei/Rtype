@@ -45,13 +45,22 @@ impl Recording {
         })
     }
 
-    pub fn finish(mut self) -> anyhow::Result<Vec<u8>> {
-        // Drop the stream to stop recording
+    /// Returns Ok(None) if the recording is too quiet (silence protection).
+    pub fn finish(mut self) -> anyhow::Result<Option<Vec<u8>>> {
         drop(self.stream.take());
         std::thread::sleep(std::time::Duration::from_millis(50));
 
         let samples = self.samples.lock().unwrap();
-        encode_wav(&samples, self.sample_rate, self.channels)
+
+        if samples.is_empty() {
+            return Ok(None);
+        }
+        let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+        if rms < 0.01 {
+            return Ok(None);
+        }
+
+        encode_wav(&samples, self.sample_rate, self.channels).map(Some)
     }
 }
 
