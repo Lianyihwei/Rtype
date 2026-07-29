@@ -2,12 +2,28 @@
 /// Blocks the main thread in a modal loop; winit resumes after dismiss.
 use objc2::rc::Retained;
 use objc2::{msg_send, MainThreadOnly};
-use objc2_app_kit::{NSAlert, NSSecureTextField, NSTextField, NSView};
+use objc2_app_kit::{
+    NSAlert, NSButton, NSMenu, NSMenuItem, NSPopUpButton, NSSecureTextField, NSTextField, NSView,
+};
 use objc2_foundation::{MainThreadMarker, NSRect, NSString};
 use winit::event_loop::EventLoopProxy;
 
 use crate::config::Config;
 use crate::UserEvent;
+
+const HOTKEY_OPTIONS: &[&str] = &[
+    "RightCmd",
+    "RightCtrl",
+    "RightAlt",
+    "F5",
+    "F6",
+    "F7",
+    "F8",
+    "F9",
+    "F10",
+    "F11",
+    "F12",
+];
 
 // ── Layout helpers ────────────────────────────────────────────────────────────
 
@@ -53,6 +69,50 @@ unsafe fn str_val(obj: &objc2::runtime::AnyObject) -> String {
     ns.to_string()
 }
 
+// ── Edit menu shim ────────────────────────────────────────────────────────────
+
+/// Install a minimal Edit menu on NSApp so Cmd+X/C/V/A work inside NSAlert.
+/// LSUIElement apps have no visible menu bar, but the main menu still drives
+/// key equivalents through the responder chain.
+///
+/// We access NSApplication via AnyClass::get to avoid the objc2 0.5/0.6
+/// version mismatch in the dependency graph (objc2-speech pulls in 0.5).
+unsafe fn install_edit_menu(mtm: MainThreadMarker) {
+    use objc2::runtime::{AnyClass, AnyObject};
+    use std::ffi::CStr;
+
+    let cls = AnyClass::get(CStr::from_bytes_with_nul(b"NSApplication\0").unwrap()).unwrap();
+    let app: *mut AnyObject = msg_send![cls, sharedApplication];
+
+    let main_menu: Retained<NSMenu> = msg_send![NSMenu::alloc(mtm), init];
+    let edit_item: Retained<NSMenuItem> = msg_send![NSMenuItem::alloc(mtm), init];
+    let edit_menu: Retained<NSMenu> = msg_send![
+        NSMenu::alloc(mtm),
+        initWithTitle: &*NSString::from_str("Edit")
+    ];
+
+    for (title, sel_bytes, key) in [
+        ("Undo", &b"undo:\0"[..], "z"),
+        ("Cut", &b"cut:\0"[..], "x"),
+        ("Copy", &b"copy:\0"[..], "c"),
+        ("Paste", &b"paste:\0"[..], "v"),
+        ("Select All", &b"selectAll:\0"[..], "a"),
+    ] {
+        let action = objc2::runtime::Sel::register(CStr::from_bytes_with_nul(sel_bytes).unwrap());
+        let item: Retained<NSMenuItem> = msg_send![
+            NSMenuItem::alloc(mtm),
+            initWithTitle: &*NSString::from_str(title),
+            action: action,
+            keyEquivalent: &*NSString::from_str(key)
+        ];
+        let _: () = msg_send![&*edit_menu, addItem: &*item];
+    }
+
+    let _: () = msg_send![&*edit_item, setSubmenu: &*edit_menu];
+    let _: () = msg_send![&*main_menu, addItem: &*edit_item];
+    let _: () = msg_send![app, setMainMenu: &*main_menu];
+}
+
 // ── Public entry point ────────────────────────────────────────────────────────
 
 pub fn open(proxy: &EventLoopProxy<UserEvent>, config: &Config, mtm: MainThreadMarker) {
@@ -69,9 +129,9 @@ unsafe fn open_inner(proxy: &EventLoopProxy<UserEvent>, config: &Config, mtm: Ma
     let _: () = msg_send![&*alert, addButtonWithTitle: &*NSString::from_str("儲存")];
     let _: () = msg_send![&*alert, addButtonWithTitle: &*NSString::from_str("取消")];
 
-    // Container view (width=400, height=120 = 4 rows × 30px)
+    // Container view (width=400, height=150 = 5 rows × 30px)
     let container: Retained<NSView> =
-        msg_send![NSView::alloc(mtm), initWithFrame: r(0.0, 0.0, 400.0, 120.0)];
+        msg_send![NSView::alloc(mtm), initWithFrame: r(0.0, 0.0, 400.0, 150.0)];
 
     macro_rules! add {
         ($v:expr) => {
@@ -79,7 +139,15 @@ unsafe fn open_inner(proxy: &EventLoopProxy<UserEvent>, config: &Config, mtm: Ma
         };
     }
 
-    // Row y positions (bottom-up): 4, 34, 64, 94
+    // Row y positions (bottom-up): 4, 34, 64, 94, 124
+    add!(lbl("Jarvis 模式：", 124.0, mtm));
+    let jarvis_cb: Retained<NSButton> =
+        msg_send![NSButton::alloc(mtm), initWithFrame: r(98.0, 120.0, 280.0, 26.0)];
+    let _: () = msg_send![&*jarvis_cb, setButtonType: 3u64]; // NSSwitchButton (checkbox)
+    let _: () = msg_send![&*jarvis_cb, setTitle: &*NSString::from_str("啟用（AI 自動判斷：輸入文字 或 執行動作）")];
+    let _: () = msg_send![&*jarvis_cb, setState: if config.jarvis_mode { 1i64 } else { 0i64 }];
+    add!(jarvis_cb);
+
     add!(lbl("API Key：", 94.0, mtm));
     let api_fld = sfld(&config.api_key, 94.0, mtm);
     add!(api_fld);
@@ -88,9 +156,18 @@ unsafe fn open_inner(proxy: &EventLoopProxy<UserEvent>, config: &Config, mtm: Ma
     let model_fld = fld(&config.model, "", 64.0, mtm);
     add!(model_fld);
 
-    add!(lbl("快捷鍵：", 34.0, mtm));
-    let hk_fld = fld(&config.hotkey, "RightCmd / F5 / RightCtrl …", 34.0, mtm);
-    add!(hk_fld);
+    // Hotkey — NSPopUpButton (dropdown) instead of free-text field
+    add!(lbl("快捷鍵：", 36.0, mtm));
+    let hk_popup: Retained<NSPopUpButton> = msg_send![
+        NSPopUpButton::alloc(mtm),
+        initWithFrame: r(98.0, 32.0, 302.0, 26.0),
+        pullsDown: false
+    ];
+    for opt in HOTKEY_OPTIONS {
+        let _: () = msg_send![&*hk_popup, addItemWithTitle: &*NSString::from_str(opt)];
+    }
+    let _: () = msg_send![&*hk_popup, selectItemWithTitle: &*NSString::from_str(&config.hotkey)];
+    add!(hk_popup);
 
     add!(lbl("自訂詞典：", 4.0, mtm));
     let vocab_fld = fld(
@@ -103,6 +180,11 @@ unsafe fn open_inner(proxy: &EventLoopProxy<UserEvent>, config: &Config, mtm: Ma
 
     let _: () = msg_send![&*alert, setAccessoryView: &*container];
 
+    // LSUIElement apps have no menu bar, so Cmd+V has no Edit>Paste item to
+    // route through. Temporarily install a minimal Edit menu so the key
+    // equivalent reaches the text field's field editor.
+    install_edit_menu(mtm);
+
     // Run modal — blocks until button clicked
     // NSAlertFirstButtonReturn = 1000
     let response: isize = msg_send![&*alert, runModal];
@@ -113,25 +195,22 @@ unsafe fn open_inner(proxy: &EventLoopProxy<UserEvent>, config: &Config, mtm: Ma
     // Read values
     let api_key = str_val(api_fld.as_ref());
     let model = str_val(model_fld.as_ref());
-    let hotkey = {
-        let v = str_val(hk_fld.as_ref());
-        if v.trim().is_empty() {
-            config.hotkey.clone()
-        } else {
-            v.trim().to_string()
-        }
-    };
+    let hotkey: Retained<NSString> = msg_send![&*hk_popup, titleOfSelectedItem];
+    let hotkey = hotkey.to_string();
     let vocabulary = str_val(vocab_fld.as_ref())
         .split(',')
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
+    let jarvis_state: i64 = msg_send![&*jarvis_cb, state];
+    let jarvis_mode = jarvis_state == 1;
 
     let new_cfg = Config {
         api_key,
         model,
         hotkey,
         vocabulary,
+        jarvis_mode,
         prompt: config.prompt.clone(),
     };
 

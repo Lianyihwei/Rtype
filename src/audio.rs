@@ -1,9 +1,11 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub struct Recording {
     stream: Option<cpal::Stream>,
     samples: Arc<Mutex<Vec<f32>>>,
+    level: Arc<AtomicU32>,
     pub sample_rate: u32,
     pub channels: u16,
 }
@@ -21,6 +23,8 @@ impl Recording {
 
         let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
         let samples_clone = samples.clone();
+        let level = Arc::new(AtomicU32::new(0));
+        let level_clone = level.clone();
 
         let stream = device.build_input_stream(
             &config.into(),
@@ -31,6 +35,11 @@ impl Recording {
                 if let Some(cb) = &live_cb {
                     cb(data.to_vec());
                 }
+                let rms = (data.iter().map(|sample| sample * sample).sum::<f32>()
+                    / data.len().max(1) as f32)
+                    .sqrt()
+                    .clamp(0.0, 1.0);
+                level_clone.store((rms * 10_000.0) as u32, Ordering::Relaxed);
             },
             |err| eprintln!("音訊錯誤: {}", err),
             None,
@@ -40,9 +49,14 @@ impl Recording {
         Ok(Recording {
             stream: Some(stream),
             samples,
+            level,
             sample_rate,
             channels,
         })
+    }
+
+    pub fn level(&self) -> f32 {
+        self.level.load(Ordering::Relaxed) as f32 / 10_000.0
     }
 
     /// Returns Ok(None) if the recording is too quiet (silence protection).

@@ -9,6 +9,12 @@ pub struct Config {
     pub prompt: Prompt,
     #[serde(default)]
     pub vocabulary: Vec<String>,
+    #[serde(default = "default_true")]
+    pub jarvis_mode: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
@@ -50,8 +56,12 @@ impl Config {
             }
         }
 
-        let content = fs::read_to_string(&path)
-            .map_err(|_| anyhow::anyhow!("找不到設定檔：{}\n請複製 config.toml.example 並填入 API Key。", path.display()))?;
+        let content = fs::read_to_string(&path).map_err(|_| {
+            anyhow::anyhow!(
+                "找不到設定檔：{}\n請複製 config.toml.example 並填入 API Key。",
+                path.display()
+            )
+        })?;
         Ok(toml::from_str(&content)?)
     }
 }

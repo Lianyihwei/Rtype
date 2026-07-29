@@ -39,7 +39,8 @@ pub async fn transcribe(
         let result = async {
             let r = client.post(&url).json(&body).send().await?;
             r.json::<Value>().await
-        }.await;
+        }
+        .await;
 
         let resp = match result {
             Ok(v) => v,
@@ -64,7 +65,10 @@ pub async fn transcribe(
         }
 
         let code = resp["error"]["code"].as_u64().unwrap_or(0);
-        let msg = resp["error"]["message"].as_str().unwrap_or("未知").to_string();
+        let msg = resp["error"]["message"]
+            .as_str()
+            .unwrap_or("未知")
+            .to_string();
 
         if code == 503 && attempt < 3 {
             eprintln!("Gemini 暫時過載，{} 秒後重試...", attempt);

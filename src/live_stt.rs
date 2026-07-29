@@ -2,8 +2,8 @@ use std::sync::mpsc;
 use std::thread;
 
 use block2::RcBlock;
-use objc2::AnyThread;
 use objc2::rc::autoreleasepool;
+use objc2::AnyThread;
 use objc2_avf_audio::{AVAudioCommonFormat, AVAudioFormat, AVAudioPCMBuffer};
 use objc2_foundation::{NSError, NSLocale, NSString};
 use objc2_speech::{
@@ -98,9 +98,8 @@ fn stt_thread(
         // Create recognizer ONCE — Apple recommends reusing it across sessions
         let locale_id = NSString::from_str("zh-TW");
         let locale = NSLocale::localeWithLocaleIdentifier(&locale_id);
-        let recognizer =
-            SFSpeechRecognizer::initWithLocale(SFSpeechRecognizer::alloc(), &locale)
-                .ok_or_else(|| anyhow::anyhow!("SFSpeechRecognizer 無法初始化"))?;
+        let recognizer = SFSpeechRecognizer::initWithLocale(SFSpeechRecognizer::alloc(), &locale)
+            .ok_or_else(|| anyhow::anyhow!("SFSpeechRecognizer 無法初始化"))?;
 
         if !recognizer.isAvailable() {
             return Err(anyhow::anyhow!("SFSpeechRecognizer 目前不可用"));

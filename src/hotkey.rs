@@ -19,7 +19,6 @@ const EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFFFFFF;
 const FIELD_KEYCODE: u32 = 9;
 const FIELD_SOURCE_UNIX_PID: u32 = 41; // kCGEventSourceUnixProcessID
 
-
 type CGEventRef = *const c_void;
 type CFMachPortRef = *const c_void;
 type CFRunLoopSourceRef = *const c_void;
@@ -82,8 +81,7 @@ unsafe extern "C" fn tap_callback(
     let ctx = &*(user_info as *const Ctx);
 
     // Re-enable tap if system disabled it (e.g. callback too slow)
-    if event_type == EVENT_TAP_DISABLED_BY_TIMEOUT
-        || event_type == EVENT_TAP_DISABLED_BY_USER_INPUT
+    if event_type == EVENT_TAP_DISABLED_BY_TIMEOUT || event_type == EVENT_TAP_DISABLED_BY_USER_INPUT
     {
         CGEventTapEnable(ctx.tap, true);
         return event;
@@ -151,9 +149,8 @@ pub fn start_listener(hotkey: String, on_event: impl Fn(HotkeyEvent) + Send + Sy
             });
             let ctx_ptr = Box::into_raw(ctx);
 
-            let mask = (1u64 << EVENT_FLAGS_CHANGED)
-                | (1u64 << EVENT_KEY_DOWN)
-                | (1u64 << EVENT_KEY_UP);
+            let mask =
+                (1u64 << EVENT_FLAGS_CHANGED) | (1u64 << EVENT_KEY_DOWN) | (1u64 << EVENT_KEY_UP);
 
             unsafe {
                 let tap = CGEventTapCreate(
@@ -191,14 +188,14 @@ pub fn start_listener(hotkey: String, on_event: impl Fn(HotkeyEvent) + Send + Sy
 
 fn parse_key(s: &str) -> KeyKind {
     match s {
-        "RightCmd"  => KeyKind::Modifier { keycode: 54 },
+        "RightCmd" => KeyKind::Modifier { keycode: 54 },
         "RightCtrl" => KeyKind::Modifier { keycode: 62 },
-        "RightAlt"  => KeyKind::Modifier { keycode: 61 },
-        "F5"  => KeyKind::Regular { keycode: 96  },
-        "F6"  => KeyKind::Regular { keycode: 97  },
-        "F7"  => KeyKind::Regular { keycode: 98  },
-        "F8"  => KeyKind::Regular { keycode: 100 },
-        "F9"  => KeyKind::Regular { keycode: 101 },
+        "RightAlt" => KeyKind::Modifier { keycode: 61 },
+        "F5" => KeyKind::Regular { keycode: 96 },
+        "F6" => KeyKind::Regular { keycode: 97 },
+        "F7" => KeyKind::Regular { keycode: 98 },
+        "F8" => KeyKind::Regular { keycode: 100 },
+        "F9" => KeyKind::Regular { keycode: 101 },
         "F10" => KeyKind::Regular { keycode: 109 },
         "F11" => KeyKind::Regular { keycode: 103 },
         "F12" => KeyKind::Regular { keycode: 111 },

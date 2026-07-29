@@ -15,7 +15,7 @@ copyright = "Copyright (c) 2026 lianyiwei"
 category = "Utility"
 short_description = "Voice input tool for macOS"
 long_description = "Press and hold a hotkey to record voice, release to transcribe and inject text."
-icon = ["assets/icon_idle.png"]
+icon = ["assets/AppIcon.icns"]
 resources = []
 
 [dependencies]
@@ -58,6 +58,10 @@ block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = [
     "NSAlert",
+    "NSApplication",
+    "NSButton",
+    "NSMenu",
+    "NSMenuItem",
     "NSView",
     "NSTextField",
     "NSSecureTextField",
