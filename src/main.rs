@@ -1,9 +1,11 @@
 mod audio;
 mod config;
+mod executor;
 mod gemini;
 mod hotkey;
 mod hud;
 mod inject;
+mod intent;
 mod live_stt;
 mod prefs;
 
@@ -32,9 +34,7 @@ fn check_accessibility() {
     let trusted = unsafe { AXIsProcessTrusted() };
     if !trusted {
         eprintln!("⚠️  Rtype 尚未取得輔助使用（Accessibility）權限，自動貼字可能無法作用。");
-        eprintln!(
-            "   請至 系統設定 → 隱私權與安全性 → 輔助使用，將 Rtype 加入清單並啟用。"
-        );
+        eprintln!("   請至 系統設定 → 隱私權與安全性 → 輔助使用，將 Rtype 加入清單並啟用。");
         send_notification(
             "Rtype — 需要輔助使用權限",
             "請至 系統設定 → 隱私權與安全性 → 輔助使用 開啟 Rtype 的存取權",
@@ -61,6 +61,7 @@ enum UserEvent {
     HotkeyCancelled,
     LiveText(String),
     TextReady(String),
+    ActionReady(intent::ActionCommand),
     ApiError(String),
     ResetTray,
     OpenPrefs,
@@ -131,21 +132,31 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
         if let StartCause::ResumeTimeReached { .. } = cause {
-            if self.hud_state == HudState::Processing {
+            if matches!(
+                self.hud_state,
+                HudState::Recording(_) | HudState::Processing
+            ) {
                 self.animation_tick = self.animation_tick.wrapping_add(1);
                 let state = self.hud_state.clone();
                 let tick = self.animation_tick;
                 if let Some(h) = &mut self.hud {
-                    h.redraw(&state, tick);
+                    h.redraw(
+                        &state,
+                        tick,
+                        self.recording.as_ref().map_or(0.0, audio::Recording::level),
+                    );
                 }
             }
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.hud_state == HudState::Processing {
+        if matches!(
+            self.hud_state,
+            HudState::Recording(_) | HudState::Processing
+        ) {
             event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(120),
+                Instant::now() + Duration::from_millis(50),
             ));
         }
     }
@@ -171,7 +182,7 @@ impl ApplicationHandler<UserEvent> for App {
                     let state = self.hud_state.clone();
                     let tick = self.animation_tick;
                     if let Some(h) = &mut self.hud {
-                        h.show(&state, tick);
+                        h.show(&state, tick, 0.0);
                     }
 
                     match rec.finish() {
@@ -180,13 +191,28 @@ impl ApplicationHandler<UserEvent> for App {
                             let config = self.config.clone();
                             let client = self.http_client.clone();
                             self.rt.spawn(async move {
-                                match gemini::transcribe(&config, &client, &wav).await {
-                                    Ok(text) => {
-                                        let _ = proxy.send_event(UserEvent::TextReady(text));
+                                if config.jarvis_mode {
+                                    match intent::process(&config, &client, &wav).await {
+                                        Ok(intent::IntentResult::Text(text)) => {
+                                            let _ = proxy.send_event(UserEvent::TextReady(text));
+                                        }
+                                        Ok(intent::IntentResult::Action(cmd)) => {
+                                            let _ = proxy.send_event(UserEvent::ActionReady(cmd));
+                                        }
+                                        Err(e) => {
+                                            let _ = proxy
+                                                .send_event(UserEvent::ApiError(e.to_string()));
+                                        }
                                     }
-                                    Err(e) => {
-                                        let _ =
-                                            proxy.send_event(UserEvent::ApiError(e.to_string()));
+                                } else {
+                                    match gemini::transcribe(&config, &client, &wav).await {
+                                        Ok(text) => {
+                                            let _ = proxy.send_event(UserEvent::TextReady(text));
+                                        }
+                                        Err(e) => {
+                                            let _ = proxy
+                                                .send_event(UserEvent::ApiError(e.to_string()));
+                                        }
                                     }
                                 }
                             });
@@ -219,7 +245,11 @@ impl ApplicationHandler<UserEvent> for App {
                     let state = self.hud_state.clone();
                     let tick = self.animation_tick;
                     if let Some(h) = &mut self.hud {
-                        h.redraw(&state, tick);
+                        h.redraw(
+                            &state,
+                            tick,
+                            self.recording.as_ref().map_or(0.0, audio::Recording::level),
+                        );
                     }
                 }
             }
@@ -229,6 +259,17 @@ impl ApplicationHandler<UserEvent> for App {
                 if !text.is_empty() {
                     if let Err(e) = inject::paste(&text) {
                         eprintln!("貼上失敗: {}", e);
+                    }
+                }
+            }
+
+            UserEvent::ActionReady(cmd) => {
+                self.finish_hud();
+                match executor::run(&cmd) {
+                    Ok(desc) => eprintln!("⚡ {}", desc),
+                    Err(e) => {
+                        eprintln!("執行失敗: {}", e);
+                        send_notification("Rtype", &format!("執行失敗：{}", e));
                     }
                 }
             }
@@ -280,7 +321,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if h.window.id() == window_id {
                     let state = self.hud_state.clone();
                     let tick = self.animation_tick;
-                    h.redraw(&state, tick);
+                    h.redraw(&state, tick, 0.0);
                 }
             }
         }
@@ -295,13 +336,12 @@ impl App {
         }
 
         // Build audio callback that forwards samples to the STT thread
-        let live_cb: Option<Box<dyn Fn(Vec<f32>) + Send>> =
-            self.live_stt.as_ref().map(|stt| {
-                let sender = stt.sender();
-                Box::new(move |samples: Vec<f32>| {
-                    sender.send_samples(samples);
-                }) as Box<dyn Fn(Vec<f32>) + Send>
-            });
+        let live_cb: Option<Box<dyn Fn(Vec<f32>) + Send>> = self.live_stt.as_ref().map(|stt| {
+            let sender = stt.sender();
+            Box::new(move |samples: Vec<f32>| {
+                sender.send_samples(samples);
+            }) as Box<dyn Fn(Vec<f32>) + Send>
+        });
 
         match audio::Recording::start(live_cb) {
             Ok(rec) => {
@@ -312,7 +352,7 @@ impl App {
                 let state = self.hud_state.clone();
                 let tick = self.animation_tick;
                 if let Some(h) = &mut self.hud {
-                    h.show(&state, tick);
+                    h.show(&state, tick, 0.0);
                 }
             }
             Err(e) => {

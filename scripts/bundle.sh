@@ -8,6 +8,11 @@ PLIST="$APP/Contents/Info.plist"
 echo "==> cargo bundle --release"
 ~/.cargo/bin/cargo bundle --release
 
+if [[ ! -f "$PLIST" ]]; then
+  echo "Bundle output missing: $PLIST" >&2
+  exit 1
+fi
+
 echo "==> Patching Info.plist"
 /usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" "$PLIST" 2>/dev/null || \
   /usr/libexec/PlistBuddy -c "Set :LSUIElement true" "$PLIST"
