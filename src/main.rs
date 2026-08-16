@@ -29,6 +29,35 @@ fn send_notification(title: &str, message: &str) {
         .spawn();
 }
 
+// ── 單一程序鎖 ───────────────────────────────────────────────────────────────
+#[link(name = "System", kind = "dylib")]
+unsafe extern "C" {
+    fn flock(fd: i32, operation: i32) -> i32;
+}
+const LOCK_EX: i32 = 2;
+const LOCK_NB: i32 = 4;
+
+/// 確保同時只有一個 rtype 程序在跑。鎖檔隨程序結束由作業系統自動釋放。
+fn acquire_single_instance_lock() -> anyhow::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+
+    let home = std::env::var("HOME")?;
+    let dir = std::path::PathBuf::from(home).join(".config/rtype");
+    std::fs::create_dir_all(&dir)?;
+    let lock_path = dir.join("rtype.lock");
+
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(&lock_path)?;
+
+    let ret = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+    if ret != 0 {
+        anyhow::bail!("已有其他 Rtype 程序在執行中");
+    }
+    Ok(file)
+}
+
 /// 檢查 Accessibility 權限；若未授權，發出通知並印出提示
 fn check_accessibility() {
     let trusted = unsafe { AXIsProcessTrusted() };
@@ -158,6 +187,8 @@ impl ApplicationHandler<UserEvent> for App {
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(50),
             ));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 
@@ -409,6 +440,15 @@ fn load_icon(bytes: &[u8]) -> Icon {
 }
 
 fn main() -> anyhow::Result<()> {
+    let _instance_lock = match acquire_single_instance_lock() {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("⚠️  {e}");
+            send_notification("Rtype", "已在執行中，本次啟動已略過");
+            return Ok(());
+        }
+    };
+
     let config = config::Config::load()?;
 
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
@@ -435,7 +475,9 @@ fn main() -> anyhow::Result<()> {
 
     let mut app = App {
         config,
-        http_client: reqwest::Client::new(),
+        http_client: reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()?,
         recording: None,
         live_stt: None,
         rt: tokio::runtime::Runtime::new()?,
