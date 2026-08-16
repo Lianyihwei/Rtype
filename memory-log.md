@@ -1,5 +1,44 @@
 # Rtype Development Memory Log
 
+## [2026-08-16] ChatGPT App 內語音貼上衝突 — 已改快捷鍵處理
+
+### 目標與決策
+
+- 使用者回報：在 ChatGPT 桌面 App 裡用 rtype 錄音時，很容易貼不上文字，懷疑是衝突。
+
+### 驗證結果
+
+- 已確認：ChatGPT.app 自帶一支全域按鍵監聽程序 `Contents/Resources/native/bare-modifier-monitor --key DoubleCommand --immediate`，監聽系統層級「連按兩下 Command」手勢，跟 rtype 用 `CGEventTap` 監聽 Right Cmd（`config.toml` 的 `hotkey = "RightCmd"`）屬於同一類機制，兩邊都在搶 Command 鍵事件。
+- 目前判斷：rtype 按住／放開 Right Cmd 的節奏，容易被 ChatGPT 的 DoubleCommand 監聽誤判為連按兩下，觸發它自己的手勢行為、搶走視窗焦點，導致 rtype 執行 Cmd+V 貼上時焦點已經不在原本輸入框。
+- 尚未確認：ChatGPT 那支監聽程序觸發後實際做了什麼（黑盒行為，不確定是彈窗、切換視窗還是其他）。
+
+### 待處理事項
+
+- 已建議使用者把 `hotkey` 從 `RightCmd` 換成非 Command 家族的鍵（`RightCtrl`／`RightAlt`／F5–F12），避開衝突。
+- 已排查 Right Control 在本機的衝突風險：沒有 Karabiner／Hammerspoon／BetterTouchTool／Keyboard Maestro 在跑，沒有系統層級按鍵重新對應，目前唯一的全域按鍵監聽是 ChatGPT 的 DoubleCommand（只盯 Command 鍵，跟 Right Ctrl 無關）。Wispr Flow、Typeless 這兩個裝過的語音工具目前沒有常駐執行。
+- 已執行：`~/.config/rtype/config.toml`（使用者本機實際設定，含 API key，不在 git 追蹤範圍）與 `config.toml.example`（repo 內範例檔）的 `hotkey` 都改成 `RightCtrl`。`CHANGELOG.md` 補上條目，commit 並 push 到 GitHub `main`。
+- 待處理：使用者尚未重啟 rtype 套用新快捷鍵、也還沒實際在 ChatGPT App 裡測試新快捷鍵是否真的解決貼上問題。
+
+## [2026-08-16] 優化轉錄提示詞（去贅詞、去重複、補標點）
+
+### 目標與決策
+
+- 使用者要求：轉錄時移除語助詞／贅詞（嗯、啊、呃、額）、偵測並修剪重複講的句子或詞（結巴、卡詞），並補上適當標點，同時要保留原本完整意思。
+
+### 修改內容
+
+- 改的是 `~/.config/rtype/config.toml` 的 `[prompt] system`（使用者本機設定檔，不在 git repo 內），不是程式碼；不需重新編譯，重啟 rtype 即生效。
+- `config.toml.example`（repo 內的範例檔）尚未同步更新，內容還是舊版提示詞。
+
+### 驗證結果
+
+- 尚未確認：使用者還沒實際重啟測試新提示詞的效果。
+
+### 待處理事項
+
+- 等使用者測試回饋，視需要再調整提示詞用字。
+- 視情況決定要不要把改進後的提示詞同步回 `config.toml.example`，讓其他環境安裝時也有這個版本。
+
 ## [2026-08-16] 語音無法貼上輸入框 — 已排除，CPU 空轉問題待修
 
 ### 目標與決策
@@ -25,7 +64,7 @@
   2. CPU 空轉：`about_to_wait` 補 `else` 分支，非 Recording/Processing 狀態時明確 `set_control_flow(ControlFlow::Wait)`。
   3. API 逾時：`reqwest::Client::builder().timeout(Duration::from_secs(15))` 取代 `Client::new()`（`main.rs` 建立 `App` 時）。
 - 刻意不做：轉錄中按 Esc 取消（判斷與本次 bug 無因果關係，先不擴大範圍）。
-- 待處理：使用者尚未決定是否要重新編譯安裝到 `/Applications/Rtype.app`（目前該正式版仍是修復前的版本，只有 `target/debug` 是新版）。
+- 已完成：`scripts/bundle.sh` 重新編譯正式版，安裝到 `/Applications/Rtype.app` 並重啟確認正常運作；CHANGELOG.md 補上 2026-08-16 條目；commit `20476bc` 已 push 到 GitHub `main`。這次修復到此結束。
 
 ## [2026-07-29] Freeform pet voice HUD
 
