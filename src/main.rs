@@ -96,6 +96,7 @@ enum UserEvent {
     AskReady(u64, Option<String>, String, String),
     ActionReady(u64, intent::ActionCommand),
     ApiError(u64, String),
+    PasteFinished(Result<(), String>),
     ResetTray(u64),
     OpenPrefs,
     ConfigUpdated(config::Config),
@@ -372,9 +373,18 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.finish_hud();
                 if !text.is_empty() {
-                    if let Err(e) = inject::paste(&text) {
-                        eprintln!("貼上失敗: {}", e);
-                    }
+                    let proxy = self.proxy.clone();
+                    inject::paste_in_background(text, move |result| {
+                        let _ = proxy.send_event(UserEvent::PasteFinished(
+                            result.map_err(|e| e.to_string()),
+                        ));
+                    });
+                }
+            }
+
+            UserEvent::PasteFinished(result) => {
+                if let Err(e) = result {
+                    eprintln!("貼上失敗: {}", e);
                 }
             }
 

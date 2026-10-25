@@ -114,6 +114,9 @@ const SELECTION_MAX_CHARS: usize = 20_000;
 pub fn copy_selection() -> Option<String> {
     wait_for_hotkey_release()?;
 
+    let _lock = crate::inject::CLIPBOARD_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut clipboard = arboard::Clipboard::new().ok()?;
     // Only text can be restored; skip the probe if the clipboard holds an image
     // or files, otherwise the user's clipboard would be lost.
