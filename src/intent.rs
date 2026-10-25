@@ -157,3 +157,73 @@ fn parse_intent(raw: &str) -> IntentResult {
         _ => IntentResult::Text(cleaned.to_string()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(r: IntentResult) -> String {
+        match r {
+            IntentResult::Text(t) => t,
+            IntentResult::Action(a) => panic!("expected text, got {a:?}"),
+        }
+    }
+
+    fn action(r: IntentResult) -> ActionCommand {
+        match r {
+            IntentResult::Action(a) => a,
+            IntentResult::Text(t) => panic!("expected action, got {t:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_text_intent() {
+        assert_eq!(
+            text(parse_intent(r#"{"type":"text","content":"打開設定之後你會看到面板"}"#)),
+            "打開設定之後你會看到面板"
+        );
+    }
+
+    #[test]
+    fn parses_search_action() {
+        let a = action(parse_intent(
+            r#"{"type":"action","action":"search_web","query":"新竹天氣"}"#,
+        ));
+        assert_eq!(a.action, "search_web");
+        assert_eq!(a.query.as_deref(), Some("新竹天氣"));
+        assert_eq!(a.app, None);
+        assert_eq!(a.url, None);
+    }
+
+    #[test]
+    fn parses_open_app_and_url_actions() {
+        let a = action(parse_intent(r#"{"type":"action","action":"open_app","app":"Slack"}"#));
+        assert_eq!(a.app.as_deref(), Some("Slack"));
+        let a = action(parse_intent(
+            r#"{"type":"action","action":"open_url","url":"https://example.com"}"#,
+        ));
+        assert_eq!(a.url.as_deref(), Some("https://example.com"));
+    }
+
+    #[test]
+    fn strips_markdown_code_fences() {
+        let raw = "```json\n{\"type\":\"action\",\"action\":\"open_app\",\"app\":\"Notes\"}\n```";
+        assert_eq!(action(parse_intent(raw)).app.as_deref(), Some("Notes"));
+    }
+
+    #[test]
+    fn non_json_falls_back_to_trimmed_text() {
+        assert_eq!(text(parse_intent("  只是一段文字  ")), "只是一段文字");
+    }
+
+    #[test]
+    fn unknown_type_falls_back_to_raw_text() {
+        let raw = r#"{"type":"other","content":"x"}"#;
+        assert_eq!(text(parse_intent(raw)), raw);
+    }
+
+    #[test]
+    fn text_without_content_is_empty() {
+        assert_eq!(text(parse_intent(r#"{"type":"text"}"#)), "");
+    }
+}

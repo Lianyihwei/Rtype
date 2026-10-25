@@ -76,3 +76,43 @@ fn config_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_default();
     PathBuf::from(home).join(".config/rtype/config.toml")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEGACY: &str = r#"
+api_key = "k"
+hotkey = "Fn"
+model = "gemini-test"
+
+[prompt]
+system = "s"
+"#;
+
+    #[test]
+    fn legacy_config_without_translate_language_uses_default() {
+        let cfg: Config = toml::from_str(LEGACY).unwrap();
+        assert_eq!(cfg.translate_language, "繁體中文");
+        assert!(cfg.vocabulary.is_empty());
+        assert!(cfg.jarvis_mode);
+    }
+
+    #[test]
+    fn explicit_translate_language_is_kept() {
+        let toml = LEGACY.replace(
+            "model = \"gemini-test\"",
+            "model = \"gemini-test\"\ntranslate_language = \"English\"",
+        );
+        let cfg: Config = toml::from_str(&toml).unwrap();
+        assert_eq!(cfg.translate_language, "English");
+    }
+
+    #[test]
+    fn saved_config_round_trips() {
+        let cfg: Config = toml::from_str(LEGACY).unwrap();
+        let again: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(again.translate_language, cfg.translate_language);
+        assert_eq!(again.hotkey, cfg.hotkey);
+    }
+}

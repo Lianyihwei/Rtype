@@ -54,14 +54,8 @@ pub async fn transcribe(
             }
         };
 
-        if let Some(text) = resp["candidates"][0]["content"]["parts"][0]["text"].as_str() {
-            // Strip control characters to prevent newlines being interpreted as
-            // shell commands when pasted into a terminal window
-            let safe = text
-                .chars()
-                .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
-                .collect::<String>();
-            return Ok(safe.trim().to_string());
+        if let Some(text) = response_text(&resp) {
+            return Ok(text);
         }
 
         let code = resp["error"]["code"].as_u64().unwrap_or(0);
@@ -140,17 +134,63 @@ async fn generate_audio(
         .json::<Value>()
         .await
         .map_err(|_| anyhow::anyhow!("Gemini request failed (invalid response)"))?;
-    if let Some(text) = resp["candidates"][0]["content"]["parts"][0]["text"].as_str() {
-        return Ok(text
-            .chars()
-            .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
-            .collect::<String>()
-            .trim()
-            .to_string());
+    if let Some(text) = response_text(&resp) {
+        return Ok(text);
     }
     let code = resp["error"]["code"].as_u64();
     match code {
         Some(code) => anyhow::bail!("Gemini request failed (API code {})", code),
         None => anyhow::bail!("Gemini request failed (empty response)"),
+    }
+}
+
+/// Extract the first candidate's text from a generateContent response.
+/// Control characters become spaces to prevent newlines being interpreted as
+/// shell commands when pasted into a terminal window.
+fn response_text(resp: &Value) -> Option<String> {
+    let text = resp["candidates"][0]["content"]["parts"][0]["text"].as_str()?;
+    Some(
+        text.chars()
+            .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
+            .collect::<String>()
+            .trim()
+            .to_string(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(text: &str) -> Value {
+        json!({"candidates":[{"content":{"parts":[{"text":text}]}}]})
+    }
+
+    #[test]
+    fn response_text_reads_first_candidate() {
+        assert_eq!(response_text(&candidate("你好")).as_deref(), Some("你好"));
+    }
+
+    #[test]
+    fn response_text_replaces_control_chars_but_keeps_tabs() {
+        assert_eq!(
+            response_text(&candidate("  ls\nrm -rf\r\tx  ")).as_deref(),
+            Some("ls rm -rf \tx")
+        );
+    }
+
+    #[test]
+    fn response_text_is_none_for_error_payload() {
+        let resp = json!({"error":{"code":503,"message":"overloaded"}});
+        assert_eq!(response_text(&resp), None);
+    }
+
+    #[test]
+    fn response_text_is_none_without_text_part() {
+        assert_eq!(response_text(&json!({"candidates":[]})), None);
+        assert_eq!(
+            response_text(&json!({"candidates":[{"content":{"parts":[{"inline_data":{}}]}}]})),
+            None
+        );
     }
 }
