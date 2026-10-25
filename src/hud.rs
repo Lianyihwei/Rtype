@@ -9,6 +9,7 @@ use winit::event_loop::{ActiveEventLoop, OwnedDisplayHandle};
 use winit::monitor::MonitorHandle;
 use winit::window::{Window, WindowAttributes, WindowLevel};
 
+use crate::gemini::Language;
 use crate::hotkey::RecordingMode;
 
 // Logical points. Drawing converts them to physical pixels with the window scale.
@@ -28,6 +29,14 @@ const TEXT_W: f32 = PANEL_W as f32 - 72.0;
 const ANSWER_W: f32 = PANEL_W as f32 - 68.0;
 const SELECTED_MAX_CHARS: usize = 84;
 const ANSWER_PAD: i32 = 18;
+// Translate panel: the language row sits between the title and the text.
+const TRANSLATE_TOP: i32 = 92;
+const ROW_Y: f32 = 48.0;
+const ROW_H: f32 = 28.0;
+const CHIP_X0: f32 = 24.0;
+const CHIP_GAP: f32 = 8.0;
+const COPY_W: f32 = 72.0;
+const COPY_X: f32 = PANEL_W as f32 - 24.0 - COPY_W;
 
 #[derive(Clone, PartialEq)]
 pub enum HudState {
@@ -44,6 +53,75 @@ pub enum HudState {
         question: String,
         answer: String,
     },
+    TranslateResult {
+        source: String,
+        instruction: Option<String>,
+        target: Language,
+        /// Translation, or a loading/error message when `ready` is false.
+        translation: String,
+        ready: bool,
+        copied: bool,
+    },
+}
+
+impl HudState {
+    pub fn is_panel(&self) -> bool {
+        matches!(
+            self,
+            HudState::AskResult { .. } | HudState::TranslateResult { .. }
+        )
+    }
+}
+
+/// The text blocks shared by the Ask and Translate panels.
+struct PanelText<'a> {
+    top: i32,
+    question: &'a str,
+    selected: Option<&'a str>,
+    heading: String,
+    answer: &'a str,
+    markdown: bool,
+}
+
+fn panel_text(state: &HudState) -> Option<PanelText<'_>> {
+    match state {
+        HudState::AskResult {
+            selected_text,
+            question,
+            answer,
+        } => Some(PanelText {
+            top: QUESTION_Y,
+            question,
+            selected: selected_text.as_deref(),
+            heading: "回答".to_string(),
+            answer,
+            markdown: true,
+        }),
+        HudState::TranslateResult {
+            source,
+            instruction,
+            target,
+            translation,
+            ..
+        } => {
+            let resolved = target.resolve(source).label();
+            // With Auto, a spoken instruction may pick the language itself.
+            let heading = match (target, instruction) {
+                (Language::Auto, Some(_)) => "譯文 · 依口述指令".to_string(),
+                (Language::Auto, None) => format!("譯文 · 自動（{}）", resolved),
+                _ => format!("譯文 · {}", resolved),
+            };
+            Some(PanelText {
+                top: TRANSLATE_TOP,
+                question: instruction.as_deref().unwrap_or("翻譯選取文字"),
+                selected: Some(source),
+                heading,
+                answer: translation,
+                markdown: false,
+            })
+        }
+        _ => None,
+    }
 }
 
 pub struct Hud {
@@ -95,7 +173,7 @@ impl Hud {
     pub fn show(&mut self, state: &HudState, tick: u32, level: f32) {
         // The window may have moved to a screen with a different scale.
         self.scale = self.window.scale_factor() as f32;
-        let size = if matches!(state, HudState::AskResult { .. }) {
+        let size = if state.is_panel() {
             self.scroll_offset = 0.0;
             (PANEL_W, PANEL_H)
         } else {
@@ -118,21 +196,10 @@ impl Hud {
 
     // `dy` is logical points; positive scrolls the answer down.
     pub fn scroll(&mut self, state: &HudState, dy: f32) {
-        let HudState::AskResult {
-            selected_text,
-            question,
-            answer,
-        } = state
-        else {
+        let Some(text) = panel_text(state) else {
             return;
         };
-        let layout = ask_layout(
-            &mut self.font_system,
-            self.scale,
-            selected_text.as_deref(),
-            question,
-            answer,
-        );
+        let layout = panel_layout(&mut self.font_system, self.scale, &text);
         let content = content_height(&layout.answer, self.scale) + ANSWER_PAD * 2;
         let max = (content - layout.body_h).max(0) as f32;
         self.scroll_offset = (self.scroll_offset + dy).clamp(0.0, max);
@@ -173,22 +240,32 @@ impl Hud {
                 draw_capsule(&mut pixels, w, h, scale);
                 draw_waveform(&mut pixels, w, h, scale, 0.15, tick, true);
             }
-            HudState::AskResult {
-                selected_text,
-                question,
-                answer,
-            } => draw_ask_result(
-                &mut pixels,
-                w,
-                h,
-                scale,
-                &mut self.font_system,
-                &mut self.swash_cache,
-                selected_text.as_deref(),
-                question,
-                answer,
-                self.scroll_offset,
-            ),
+            HudState::AskResult { .. } | HudState::TranslateResult { .. } => {
+                if let Some(text) = panel_text(state) {
+                    draw_panel(
+                        &mut pixels,
+                        w,
+                        h,
+                        scale,
+                        &mut self.font_system,
+                        &mut self.swash_cache,
+                        &text,
+                        self.scroll_offset,
+                    );
+                }
+                if let HudState::TranslateResult { target, copied, .. } = state {
+                    draw_translate_controls(
+                        &mut pixels,
+                        w,
+                        h,
+                        scale,
+                        &mut self.font_system,
+                        &mut self.swash_cache,
+                        *target,
+                        *copied,
+                    );
+                }
+            }
             HudState::Hidden => {}
         }
         let Ok(mut buf) = self.surface.buffer_mut() else {
@@ -202,6 +279,41 @@ impl Hud {
 // Logical point hit test for the Ask panel close button (28x28 pt box).
 pub fn is_close_button(x: f32, y: f32) -> bool {
     (x - CLOSE_CX).abs() <= 14.0 && (y - CLOSE_CY).abs() <= 14.0
+}
+
+// Language chips as (x, width) in logical points, in `Language::MENU` order.
+fn chip_rects() -> Vec<(f32, f32)> {
+    let mut x = CHIP_X0;
+    Language::MENU
+        .iter()
+        .map(|lang| {
+            let w = 28.0 + 14.0 * lang.label().chars().count() as f32;
+            let rect = (x, w);
+            x += w + CHIP_GAP;
+            rect
+        })
+        .collect()
+}
+
+fn in_row(y: f32) -> bool {
+    (ROW_Y..ROW_Y + ROW_H).contains(&y)
+}
+
+/// Logical point hit test for the Translate panel language row.
+pub fn language_at(x: f32, y: f32) -> Option<Language> {
+    if !in_row(y) {
+        return None;
+    }
+    chip_rects()
+        .into_iter()
+        .zip(Language::MENU)
+        .find(|((cx, cw), _)| (*cx..cx + cw).contains(&x))
+        .map(|(_, lang)| lang)
+}
+
+/// Logical point hit test for the Translate panel copy button.
+pub fn is_copy_button(x: f32, y: f32) -> bool {
+    in_row(y) && (COPY_X..COPY_X + COPY_W).contains(&x)
 }
 
 pub fn mode_name(mode: RecordingMode) -> &'static str {
@@ -287,16 +399,98 @@ fn draw_capsule(out: &mut [u32], w: u32, h: u32, scale: f32) {
     );
 }
 
-fn draw_ask_result(
+// Hint, language chips and copy button on top of the shared panel.
+fn draw_translate_controls(
     out: &mut [u32],
     w: u32,
     h: u32,
     scale: f32,
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
-    selected_text: Option<&str>,
-    question: &str,
-    answer: &str,
+    target: Language,
+    copied: bool,
+) {
+    let mut hint = text_buffer(
+        font_system,
+        scale,
+        12.0,
+        20.0,
+        220.0,
+        &plain("Enter 取代 · Esc 關閉"),
+        None,
+    );
+    draw_buffer(
+        out,
+        w,
+        h,
+        scale,
+        font_system,
+        swash_cache,
+        &mut hint,
+        24.0,
+        15.0,
+        None,
+        Color::rgb(140, 140, 140),
+    );
+    let copy_label = if copied { "已複製" } else { "複製" };
+    let buttons = chip_rects()
+        .into_iter()
+        .zip(Language::MENU.map(|l| (l.label(), l == target)))
+        .chain(std::iter::once(((COPY_X, COPY_W), (copy_label, false))));
+    for ((x, bw), (label, selected)) in buttons {
+        let (fill, text) = if selected {
+            ((235, 235, 235), Color::rgb(20, 20, 20))
+        } else {
+            ((52, 52, 56), Color::rgb(225, 225, 225))
+        };
+        round_rect(
+            out,
+            w,
+            h,
+            scale,
+            x as i32,
+            ROW_Y as i32,
+            bw as i32,
+            ROW_H as i32,
+            14,
+            fill.0,
+            fill.1,
+            fill.2,
+            255,
+        );
+        let mut buf = text_buffer(
+            font_system,
+            scale,
+            13.0,
+            18.0,
+            bw,
+            &plain(label),
+            Some(Align::Center),
+        );
+        draw_buffer(
+            out,
+            w,
+            h,
+            scale,
+            font_system,
+            swash_cache,
+            &mut buf,
+            x,
+            ROW_Y + 5.0,
+            None,
+            text,
+        );
+    }
+}
+
+fn draw_panel(
+    out: &mut [u32],
+    w: u32,
+    h: u32,
+    scale: f32,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    text: &PanelText,
     scroll: f32,
 ) {
     round_rect(out, w, h, scale, 0, 0, 700, 640, 14, 255, 255, 255, 31);
@@ -356,7 +550,7 @@ fn draw_ask_result(
         255,
     );
 
-    let mut layout = ask_layout(font_system, scale, selected_text, question, answer);
+    let mut layout = panel_layout(font_system, scale, text);
     draw_buffer(
         out,
         w,
@@ -366,7 +560,7 @@ fn draw_ask_result(
         swash_cache,
         &mut layout.question,
         QUESTION_X,
-        QUESTION_Y as f32,
+        text.top as f32,
         None,
         Color::rgb(225, 225, 225),
     );
@@ -428,8 +622,8 @@ fn draw_ask_result(
         scale,
         14.0,
         20.0,
-        200.0,
-        &[("回答".to_string(), true)],
+        (card_w - 36) as f32,
+        &[(text.heading.clone(), true)],
         None,
     );
     draw_buffer(
@@ -539,25 +733,19 @@ struct AskLayout {
     body_h: i32,
 }
 
-fn ask_layout(
-    font_system: &mut FontSystem,
-    scale: f32,
-    selected_text: Option<&str>,
-    question: &str,
-    answer: &str,
-) -> AskLayout {
+fn panel_layout(font_system: &mut FontSystem, scale: f32, text: &PanelText) -> AskLayout {
     let question_buf = text_buffer(
         font_system,
         scale,
         14.0,
         20.0,
         TEXT_W,
-        &plain(question),
+        &plain(text.question),
         None,
     );
-    let mut y = QUESTION_Y + content_height(&question_buf, scale);
+    let mut y = text.top + content_height(&question_buf, scale);
     let selected_y = y + 8;
-    let selected = selected_text.map(|text| {
+    let selected = text.selected.map(|text| {
         text_buffer(
             font_system,
             scale,
@@ -573,15 +761,12 @@ fn ask_layout(
     }
     let card_y = y + 12;
     let card_h = PANEL_H as i32 - 16 - card_y;
-    let answer_buf = text_buffer(
-        font_system,
-        scale,
-        16.0,
-        28.0,
-        ANSWER_W,
-        &markdown_spans(answer),
-        None,
-    );
+    let spans = if text.markdown {
+        markdown_spans(text.answer)
+    } else {
+        plain(text.answer)
+    };
+    let answer_buf = text_buffer(font_system, scale, 16.0, 28.0, ANSWER_W, &spans, None);
     AskLayout {
         question: question_buf,
         selected,
@@ -889,4 +1074,49 @@ fn blend(
     out[i] = (((r as u32 * a + ((bg >> 16) & 255) * (255 - a)) / 255) << 16)
         | (((g as u32 * a + ((bg >> 8) & 255) * (255 - a)) / 255) << 8)
         | ((b as u32 * a + (bg & 255) * (255 - a)) / 255);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_row_hit_test_follows_menu_order() {
+        let y = ROW_Y + 10.0;
+        assert_eq!(language_at(CHIP_X0 + 1.0, y), Some(Language::Auto));
+        // 自動 56 pt + 8 pt gap, then 繁體中文 84 pt.
+        assert_eq!(language_at(90.0, y), Some(Language::TraditionalChinese));
+        assert_eq!(language_at(CHIP_X0 + 60.0, y), None); // gap
+        let (last_x, last_w) = *chip_rects().last().unwrap();
+        assert_eq!(
+            language_at(last_x + last_w - 1.0, y),
+            Some(Language::SimplifiedChinese)
+        );
+        assert_eq!(language_at(CHIP_X0 + 1.0, ROW_Y - 1.0), None);
+    }
+
+    #[test]
+    fn copy_button_does_not_overlap_language_row() {
+        let (last_x, last_w) = *chip_rects().last().unwrap();
+        assert!(last_x + last_w < COPY_X);
+        assert!(is_copy_button(COPY_X + 1.0, ROW_Y + 1.0));
+        assert!(!is_copy_button(COPY_X + 1.0, ROW_Y + ROW_H + 1.0));
+        assert!(!is_close_button(COPY_X + COPY_W / 2.0, ROW_Y + ROW_H / 2.0));
+    }
+
+    #[test]
+    fn translate_heading_shows_resolved_auto_target() {
+        let state = HudState::TranslateResult {
+            source: "你好".into(),
+            instruction: None,
+            target: Language::Auto,
+            translation: String::new(),
+            ready: false,
+            copied: false,
+        };
+        let text = panel_text(&state).unwrap();
+        assert_eq!(text.heading, "譯文 · 自動（英文）");
+        assert_eq!(text.question, "翻譯選取文字");
+        assert!(!text.markdown);
+    }
 }

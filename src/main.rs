@@ -13,6 +13,8 @@ mod selection;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
+const TRANSLATING: &str = "翻譯中…";
+
 // ── macOS Accessibility framework ───────────────────────────────────────────
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -90,7 +92,19 @@ enum UserEvent {
     HotkeyStarted(hotkey::RecordingMode),
     HotkeyStopped,
     HotkeyCancelled,
-    AskPanelDismissed,
+    PanelDismissed,
+    TranslateTapped,
+    /// Selection read after a Translate tap; None keeps the voice recording.
+    TapSelection(u64, Option<String>),
+    TranslateReady {
+        session_id: u64,
+        rev: u64,
+        source: String,
+        instruction: Option<String>,
+        target: gemini::Language,
+        result: Result<String, String>,
+    },
+    TranslateConfirmed,
     LiveText(u64, String),
     TextReady(u64, String),
     AskReady(u64, Option<String>, String, String),
@@ -110,7 +124,11 @@ struct App {
     session_id: u64,
     selection_context: Option<String>,
     selection_task: Option<tokio::task::JoinHandle<Option<String>>>,
-    ask_focus: Option<selection::FocusedElement>,
+    selection_focus: Option<selection::FocusedElement>,
+    // Source App element while the Translate panel is open; Enter pastes there.
+    panel_focus: Option<selection::FocusedElement>,
+    // Bumped per translation request so stale replies are dropped.
+    translate_rev: u64,
     // Persistent STT controller — created once in resumed(), lives for app lifetime
     live_stt: Option<LiveStt>,
     rt: tokio::runtime::Runtime,
@@ -246,6 +264,8 @@ impl ApplicationHandler<UserEvent> for App {
                             let client = self.http_client.clone();
                             let mode = self.recording_mode;
                             let session_id = self.session_id;
+                            self.translate_rev = self.translate_rev.wrapping_add(1);
+                            let rev = self.translate_rev;
                             let context = self.selection_context.take();
                             let selection_task = self.selection_task.take();
                             self.rt.spawn(async move {
@@ -272,6 +292,30 @@ impl ApplicationHandler<UserEvent> for App {
                                         }
                                     }
                                 } else if mode == hotkey::RecordingMode::Translate {
+                                    let source = match selection_task {
+                                        Some(task) => task.await.unwrap_or(None),
+                                        None => None,
+                                    };
+                                    // Hold with a selection: the voice is an instruction for it.
+                                    if let Some(source) = source {
+                                        let reply = gemini::translate_with_voice(
+                                            &config, &client, &wav, &source,
+                                        )
+                                        .await;
+                                        let (instruction, result) = match reply {
+                                            Ok(v) => (v.instruction, Ok(v.translation)),
+                                            Err(e) => (None, Err(e.to_string())),
+                                        };
+                                        let _ = proxy.send_event(UserEvent::TranslateReady {
+                                            session_id,
+                                            rev,
+                                            source,
+                                            instruction,
+                                            target: gemini::Language::Auto,
+                                            result,
+                                        });
+                                        return;
+                                    }
                                     match gemini::translate(&config, &client, &wav).await {
                                         Ok(text) => {
                                             let _ = proxy
@@ -340,13 +384,144 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.selection_context = None;
                 self.selection_task = None;
-                self.ask_focus = None;
+                self.selection_focus = None;
             }
 
-            UserEvent::AskPanelDismissed => {
-                if matches!(self.hud_state, HudState::AskResult { .. }) {
-                    self.finish_hud();
+            UserEvent::PanelDismissed => {
+                if self.hud_state.is_panel() {
+                    self.close_panel();
                 }
+            }
+
+            UserEvent::TranslateTapped => {
+                if self.recording.is_none()
+                    || self.recording_mode != hotkey::RecordingMode::Translate
+                {
+                    return;
+                }
+                // Hold the listener until we know whether a selection exists.
+                let _ = self
+                    .hotkey_update
+                    .send(hotkey::ListenerCommand::Processing(true));
+                let task = self.selection_task.take();
+                let proxy = self.proxy.clone();
+                let session_id = self.session_id;
+                self.rt.spawn(async move {
+                    let source = match task {
+                        Some(task) => task.await.unwrap_or(None),
+                        None => None,
+                    };
+                    let _ = proxy.send_event(UserEvent::TapSelection(session_id, source));
+                });
+            }
+
+            UserEvent::TapSelection(session_id, source) => {
+                if session_id != self.session_id || self.recording.is_none() {
+                    return;
+                }
+                let Some(source) = source else {
+                    // No selection: keep recording; the next Fn press translates the voice.
+                    let _ = self
+                        .hotkey_update
+                        .send(hotkey::ListenerCommand::Processing(false));
+                    return;
+                };
+                // Dropping the recording stops the microphone without sending audio.
+                self.recording = None;
+                if let Some(stt) = &self.live_stt {
+                    stt.end_session();
+                }
+                let _ = self
+                    .hotkey_update
+                    .send(hotkey::ListenerCommand::RecordingDiscarded);
+                let focus = self.selection_focus.take();
+                self.finish_hud();
+                self.panel_focus = focus;
+                self.hud_state = HudState::TranslateResult {
+                    source,
+                    instruction: None,
+                    target: gemini::Language::Auto,
+                    translation: TRANSLATING.to_string(),
+                    ready: false,
+                    copied: false,
+                };
+                self.show_panel(hotkey::Panel::Translate);
+                self.request_translation();
+            }
+
+            UserEvent::TranslateReady {
+                session_id,
+                rev,
+                source,
+                instruction,
+                target,
+                result,
+            } => {
+                if session_id != self.session_id || rev != self.translate_rev {
+                    return;
+                }
+                match self.hud_state {
+                    // Hold path: the capsule was processing the voice instruction.
+                    HudState::Processing { .. } => {
+                        let focus = self.selection_focus.take();
+                        self.finish_hud();
+                        self.panel_focus = focus;
+                    }
+                    HudState::TranslateResult { .. } => {}
+                    // Panel was closed meanwhile.
+                    _ => return,
+                }
+                let (translation, ready) = match result {
+                    Ok(text) if !text.is_empty() => (text, true),
+                    Ok(_) => ("翻譯結果為空，請重試".to_string(), false),
+                    Err(e) => {
+                        eprintln!("Gemini 錯誤: {}", e);
+                        (format!("翻譯失敗：{}", e), false)
+                    }
+                };
+                self.hud_state = HudState::TranslateResult {
+                    source,
+                    instruction,
+                    target,
+                    translation,
+                    ready,
+                    copied: false,
+                };
+                self.set_tooltip("Rtype — 翻譯完成；Enter 取代選取、Esc 關閉");
+                self.show_panel(hotkey::Panel::Translate);
+            }
+
+            UserEvent::TranslateConfirmed => {
+                let HudState::TranslateResult {
+                    translation,
+                    ready: true,
+                    ..
+                } = &self.hud_state
+                else {
+                    // The listener dropped its panel flag on Enter; restore it.
+                    if matches!(self.hud_state, HudState::TranslateResult { .. }) {
+                        let _ = self
+                            .hotkey_update
+                            .send(hotkey::ListenerCommand::Panel(hotkey::Panel::Translate));
+                    }
+                    return;
+                };
+                let text = translation.clone();
+                let focus = self.panel_focus.take();
+                self.finish_hud();
+                if let Some(focus) = &focus {
+                    selection::activate_owner(focus);
+                }
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    // Give the source App time to come back to the front.
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    inject::paste_in_background(text, move |result| {
+                        let _ = proxy.send_event(UserEvent::PasteFinished(
+                            result.map_err(|e| e.to_string()),
+                        ));
+                    });
+                });
             }
 
             UserEvent::LiveText(session_id, text) => {
@@ -399,12 +574,7 @@ impl ApplicationHandler<UserEvent> for App {
                     answer,
                 };
                 self.set_tooltip("Rtype — Ask Anything 回答已準備；按 Esc 關閉面板");
-                if let Some(h) = &mut self.hud {
-                    h.show(&self.hud_state, 0, 0.0);
-                }
-                let _ = self
-                    .hotkey_update
-                    .send(hotkey::ListenerCommand::PanelVisible(true));
+                self.show_panel(hotkey::Panel::Ask);
             }
 
             UserEvent::ActionReady(session_id, cmd) => {
@@ -500,14 +670,21 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => {
                 let (x, y) = self.hud_cursor;
-                if matches!(self.hud_state, HudState::AskResult { .. })
-                    && hud::is_close_button(x, y)
-                {
-                    self.finish_hud();
+                if !self.hud_state.is_panel() {
+                    return;
+                }
+                if hud::is_close_button(x, y) {
+                    self.close_panel();
+                } else if let HudState::TranslateResult { .. } = self.hud_state {
+                    if let Some(lang) = hud::language_at(x, y) {
+                        self.change_language(lang);
+                    } else if hud::is_copy_button(x, y) {
+                        self.copy_translation();
+                    }
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if matches!(self.hud_state, HudState::AskResult { .. }) {
+                if self.hud_state.is_panel() {
                     let dy = match delta {
                         MouseScrollDelta::LineDelta(_, y) => -y * 28.0,
                         MouseScrollDelta::PixelDelta(p) => -(p.y as f32 / scale),
@@ -529,22 +706,34 @@ impl App {
         self.selection_context = None;
         let _ = self
             .hotkey_update
-            .send(hotkey::ListenerCommand::PanelVisible(false));
-        self.ask_focus = if mode == hotkey::RecordingMode::Ask {
+            .send(hotkey::ListenerCommand::Panel(hotkey::Panel::None));
+        self.panel_focus = None;
+        let reads_selection = matches!(
+            mode,
+            hotkey::RecordingMode::Ask | hotkey::RecordingMode::Translate
+        );
+        self.selection_focus = if reads_selection {
             selection::focused_element()
         } else {
             None
         };
-        self.selection_task = if mode == hotkey::RecordingMode::Ask {
-            let element = self.ask_focus.clone();
+        self.selection_task = if reads_selection {
+            // A Translate hold may last a while; the clipboard fallback waits for release.
+            let max_wait = if mode == hotkey::RecordingMode::Translate {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_millis(1500)
+            };
+            let element = self.selection_focus.clone();
             Some(self.rt.spawn_blocking(move || match element {
                 Some(element) => {
                     if selection::is_secure(&element) {
                         return None;
                     }
-                    selection::selected_text(&element).or_else(selection::copy_selection)
+                    selection::selected_text(&element)
+                        .or_else(|| selection::copy_selection(max_wait))
                 }
-                None => selection::copy_selection(),
+                None => selection::copy_selection(max_wait),
             }))
         } else {
             None
@@ -586,7 +775,7 @@ impl App {
                 }
                 self.selection_context = None;
                 self.selection_task = None;
-                self.ask_focus = None;
+                self.selection_focus = None;
                 let _ = self
                     .hotkey_update
                     .send(hotkey::ListenerCommand::RecordingFailed);
@@ -614,7 +803,7 @@ impl App {
     fn finish_hud(&mut self) {
         self.selection_context = None;
         self.selection_task = None;
-        self.ask_focus = None;
+        self.selection_focus = None;
         self.hud_state = HudState::Hidden;
         if let Some(h) = &mut self.hud {
             h.hide();
@@ -625,10 +814,113 @@ impl App {
             .send(hotkey::ListenerCommand::Processing(false));
         let _ = self
             .hotkey_update
-            .send(hotkey::ListenerCommand::PanelVisible(false));
+            .send(hotkey::ListenerCommand::Panel(hotkey::Panel::None));
+        self.panel_focus = None;
         if let Some(config) = self.queued_config.take() {
             self.config = config;
             eprintln!("延後設定已套用");
+        }
+    }
+
+    fn show_panel(&mut self, panel: hotkey::Panel) {
+        if let Some(h) = &mut self.hud {
+            h.show(&self.hud_state, 0, 0.0);
+        }
+        let _ = self
+            .hotkey_update
+            .send(hotkey::ListenerCommand::Panel(panel));
+    }
+
+    /// Esc or ×. The Translate panel hands focus back to the source App.
+    fn close_panel(&mut self) {
+        let focus = self.panel_focus.take();
+        self.finish_hud();
+        if let Some(focus) = &focus {
+            selection::activate_owner(focus);
+        }
+    }
+
+    /// Translate the panel's source with its current target and instruction.
+    fn request_translation(&mut self) {
+        let HudState::TranslateResult {
+            source,
+            instruction,
+            target,
+            ..
+        } = &self.hud_state
+        else {
+            return;
+        };
+        self.translate_rev = self.translate_rev.wrapping_add(1);
+        let (source, instruction, target) = (source.clone(), instruction.clone(), *target);
+        let rev = self.translate_rev;
+        let session_id = self.session_id;
+        let config = self.config.clone();
+        let client = self.http_client.clone();
+        let proxy = self.proxy.clone();
+        self.rt.spawn(async move {
+            let result =
+                gemini::translate_text(&config, &client, &source, target, instruction.as_deref())
+                    .await
+                    .map_err(|e| e.to_string());
+            let _ = proxy.send_event(UserEvent::TranslateReady {
+                session_id,
+                rev,
+                source,
+                instruction,
+                target,
+                result,
+            });
+        });
+    }
+
+    fn change_language(&mut self, lang: gemini::Language) {
+        let HudState::TranslateResult {
+            target,
+            translation,
+            ready,
+            copied,
+            ..
+        } = &mut self.hud_state
+        else {
+            return;
+        };
+        if *target == lang {
+            return;
+        }
+        *target = lang;
+        *translation = TRANSLATING.to_string();
+        *ready = false;
+        *copied = false;
+        if let Some(h) = &mut self.hud {
+            h.show(&self.hud_state, 0, 0.0);
+        }
+        self.request_translation();
+    }
+
+    fn copy_translation(&mut self) {
+        let HudState::TranslateResult {
+            translation,
+            ready: true,
+            copied,
+            ..
+        } = &mut self.hud_state
+        else {
+            return;
+        };
+        let text = translation.clone();
+        *copied = true;
+        self.rt.spawn_blocking(move || {
+            let _lock = inject::CLIPBOARD_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text)) {
+                eprintln!("複製失敗: {}", e);
+            }
+        });
+        let state = self.hud_state.clone();
+        if let Some(h) = &mut self.hud {
+            h.redraw(&state, 0, 0.0);
         }
     }
 }
@@ -678,9 +970,11 @@ fn main() -> anyhow::Result<()> {
                 eprintln!("快捷鍵：Started({mode:?})");
                 UserEvent::HotkeyStarted(mode)
             }
+            hotkey::HotkeyEvent::TranslateTapped => UserEvent::TranslateTapped,
             hotkey::HotkeyEvent::Stopped => UserEvent::HotkeyStopped,
             hotkey::HotkeyEvent::Cancelled => UserEvent::HotkeyCancelled,
-            hotkey::HotkeyEvent::Dismissed => UserEvent::AskPanelDismissed,
+            hotkey::HotkeyEvent::Dismissed => UserEvent::PanelDismissed,
+            hotkey::HotkeyEvent::Confirmed => UserEvent::TranslateConfirmed,
         };
         let _ = proxy_hk.send_event(user_event);
     });
@@ -698,7 +992,9 @@ fn main() -> anyhow::Result<()> {
         session_id: 0,
         selection_context: None,
         selection_task: None,
-        ask_focus: None,
+        selection_focus: None,
+        panel_focus: None,
+        translate_rev: 0,
         live_stt: None,
         rt: tokio::runtime::Runtime::new()?,
         tray: None,

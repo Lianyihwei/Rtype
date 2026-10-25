@@ -15,6 +15,7 @@ unsafe extern "C" {
         value: *mut CFTypeRef,
     ) -> i32;
     fn AXUIElementSetMessagingTimeout(e: AXUIElementRef, timeout: f32) -> i32;
+    fn AXUIElementGetPid(e: AXUIElementRef, pid: *mut i32) -> i32;
     fn AXIsProcessTrusted() -> bool;
 }
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -87,6 +88,28 @@ pub fn is_secure(element: &FocusedElement) -> bool {
     }
 }
 
+/// Bring the App that owns the captured element back to the front, so a paste
+/// lands there even after a click on the Rtype panel activated Rtype.
+pub fn activate_owner(element: &FocusedElement) {
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::msg_send;
+
+    let mut pid: i32 = 0;
+    if unsafe { AXUIElementGetPid(element.0 .0 as AXUIElementRef, &mut pid) } != 0 {
+        return;
+    }
+    let Some(cls) = AnyClass::get(c"NSRunningApplication") else {
+        return;
+    };
+    unsafe {
+        let app: *mut AnyObject = msg_send![cls, runningApplicationWithProcessIdentifier: pid];
+        if let Some(app) = app.as_ref() {
+            // NSApplicationActivateIgnoringOtherApps
+            let _: bool = msg_send![app, activateWithOptions: 1usize << 1];
+        }
+    }
+}
+
 /// Read selected text from the captured element. Failures become voice-only.
 pub fn selected_text(element: &FocusedElement) -> Option<String> {
     if is_secure(element) {
@@ -113,13 +136,15 @@ unsafe extern "C" {
 }
 
 const FN_FLAG: u64 = 0x80_0000;
+const SHIFT_FLAG: u64 = 0x2_0000;
 const SPACE_KEY: u16 = 49;
 const SELECTION_MAX_CHARS: usize = 20_000;
 
 /// Copy the current selection with Cmd+C and read it from the clipboard.
 /// Used when Accessibility does not expose the selection (e.g. Ghostty).
-pub fn copy_selection() -> Option<String> {
-    wait_for_hotkey_release()?;
+/// Waits up to `max_wait` for the hotkey to be released first.
+pub fn copy_selection(max_wait: std::time::Duration) -> Option<String> {
+    wait_for_hotkey_release(max_wait)?;
 
     let _lock = crate::inject::CLIPBOARD_LOCK
         .lock()
@@ -171,12 +196,14 @@ pub fn copy_selection() -> Option<String> {
     copied.filter(|s| !s.trim().is_empty()).map(limit_selection)
 }
 
-fn wait_for_hotkey_release() -> Option<()> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+// Shift too: Cmd+C with Shift still held becomes Cmd+Shift+C.
+fn wait_for_hotkey_release(max_wait: std::time::Duration) -> Option<()> {
+    let deadline = std::time::Instant::now() + max_wait;
     loop {
-        let fn_down = (unsafe { CGEventSourceFlagsState(1) } & FN_FLAG) != 0;
+        let flags = unsafe { CGEventSourceFlagsState(1) };
+        let modifier_down = flags & (FN_FLAG | SHIFT_FLAG) != 0;
         let space_down = unsafe { CGEventSourceKeyState(1, SPACE_KEY) };
-        if !fn_down && !space_down {
+        if !modifier_down && !space_down {
             return Some(());
         }
         if std::time::Instant::now() >= deadline {
