@@ -5,12 +5,18 @@ use std::{fs, path::PathBuf};
 pub struct Config {
     pub api_key: String,
     pub hotkey: String,
+    #[serde(default = "default_translate_language")]
+    pub translate_language: String,
     pub model: String,
     pub prompt: Prompt,
     #[serde(default)]
     pub vocabulary: Vec<String>,
     #[serde(default = "default_true")]
     pub jarvis_mode: bool,
+}
+
+fn default_translate_language() -> String {
+    "繁體中文".to_string()
 }
 
 fn default_true() -> bool {

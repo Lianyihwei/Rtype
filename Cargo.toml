@@ -14,7 +14,7 @@ version = "0.1.0"
 copyright = "Copyright (c) 2026 lianyiwei"
 category = "Utility"
 short_description = "Voice input tool for macOS"
-long_description = "Press and hold a hotkey to record voice, release to transcribe and inject text."
+long_description = "Press Fn to dictate, Fn+Shift to translate, or Fn+Space to ask a question. Press Fn again to finish."
 icon = ["assets/AppIcon.icns"]
 resources = []
 

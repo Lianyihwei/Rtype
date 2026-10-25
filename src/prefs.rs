@@ -15,6 +15,7 @@ const HOTKEY_OPTIONS: &[&str] = &[
     "RightCmd",
     "RightCtrl",
     "RightAlt",
+    "Fn",
     "F5",
     "F6",
     "F7",
@@ -125,13 +126,13 @@ unsafe fn open_inner(proxy: &EventLoopProxy<UserEvent>, config: &Config, mtm: Ma
     let _: () = msg_send![&*alert, setMessageText:
         &*NSString::from_str("Rtype 偏好設定")];
     let _: () = msg_send![&*alert, setInformativeText:
-        &*NSString::from_str("儲存後立即套用，無需重啟")];
+        &*NSString::from_str("儲存後套用；錄音或處理中則於完成後生效。Ask Anything 會將可讀取的選取文字與語音一併送至 Gemini，僅供該次回答使用。")];
     let _: () = msg_send![&*alert, addButtonWithTitle: &*NSString::from_str("儲存")];
     let _: () = msg_send![&*alert, addButtonWithTitle: &*NSString::from_str("取消")];
 
-    // Container view (width=400, height=150 = 5 rows × 30px)
+    // Container view (width=400, height=180)
     let container: Retained<NSView> =
-        msg_send![NSView::alloc(mtm), initWithFrame: r(0.0, 0.0, 400.0, 150.0)];
+        msg_send![NSView::alloc(mtm), initWithFrame: r(0.0, 0.0, 400.0, 180.0)];
 
     macro_rules! add {
         ($v:expr) => {
@@ -139,28 +140,27 @@ unsafe fn open_inner(proxy: &EventLoopProxy<UserEvent>, config: &Config, mtm: Ma
         };
     }
 
-    // Row y positions (bottom-up): 4, 34, 64, 94, 124
-    add!(lbl("Jarvis 模式：", 124.0, mtm));
+    add!(lbl("Jarvis 模式：", 154.0, mtm));
     let jarvis_cb: Retained<NSButton> =
-        msg_send![NSButton::alloc(mtm), initWithFrame: r(98.0, 120.0, 280.0, 26.0)];
+        msg_send![NSButton::alloc(mtm), initWithFrame: r(98.0, 150.0, 280.0, 26.0)];
     let _: () = msg_send![&*jarvis_cb, setButtonType: 3u64]; // NSSwitchButton (checkbox)
     let _: () = msg_send![&*jarvis_cb, setTitle: &*NSString::from_str("啟用（AI 自動判斷：輸入文字 或 執行動作）")];
     let _: () = msg_send![&*jarvis_cb, setState: if config.jarvis_mode { 1i64 } else { 0i64 }];
     add!(jarvis_cb);
 
-    add!(lbl("API Key：", 94.0, mtm));
-    let api_fld = sfld(&config.api_key, 94.0, mtm);
+    add!(lbl("API Key：", 124.0, mtm));
+    let api_fld = sfld(&config.api_key, 124.0, mtm);
     add!(api_fld);
 
-    add!(lbl("模型名稱：", 64.0, mtm));
-    let model_fld = fld(&config.model, "", 64.0, mtm);
+    add!(lbl("模型名稱：", 94.0, mtm));
+    let model_fld = fld(&config.model, "", 94.0, mtm);
     add!(model_fld);
 
     // Hotkey — NSPopUpButton (dropdown) instead of free-text field
-    add!(lbl("快捷鍵：", 36.0, mtm));
+    add!(lbl("快捷鍵：", 64.0, mtm));
     let hk_popup: Retained<NSPopUpButton> = msg_send![
         NSPopUpButton::alloc(mtm),
-        initWithFrame: r(98.0, 32.0, 302.0, 26.0),
+        initWithFrame: r(98.0, 60.0, 302.0, 26.0),
         pullsDown: false
     ];
     for opt in HOTKEY_OPTIONS {
@@ -168,6 +168,10 @@ unsafe fn open_inner(proxy: &EventLoopProxy<UserEvent>, config: &Config, mtm: Ma
     }
     let _: () = msg_send![&*hk_popup, selectItemWithTitle: &*NSString::from_str(&config.hotkey)];
     add!(hk_popup);
+
+    add!(lbl("翻譯語言：", 34.0, mtm));
+    let translate_fld = fld(&config.translate_language, "繁體中文", 32.0, mtm);
+    add!(translate_fld);
 
     add!(lbl("自訂詞典：", 4.0, mtm));
     let vocab_fld = fld(
@@ -195,6 +199,7 @@ unsafe fn open_inner(proxy: &EventLoopProxy<UserEvent>, config: &Config, mtm: Ma
     // Read values
     let api_key = str_val(api_fld.as_ref());
     let model = str_val(model_fld.as_ref());
+    let translate_language = str_val(translate_fld.as_ref());
     let hotkey: Retained<NSString> = msg_send![&*hk_popup, titleOfSelectedItem];
     let hotkey = hotkey.to_string();
     let vocabulary = str_val(vocab_fld.as_ref())
@@ -209,6 +214,7 @@ unsafe fn open_inner(proxy: &EventLoopProxy<UserEvent>, config: &Config, mtm: Ma
         api_key,
         model,
         hotkey,
+        translate_language,
         vocabulary,
         jarvis_mode,
         prompt: config.prompt.clone(),

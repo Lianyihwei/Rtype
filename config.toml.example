@@ -1,5 +1,6 @@
 api_key = "your-gemini-api-key-here"
-hotkey = "RightCtrl"
+hotkey = "RightAlt"
+translate_language = "繁體中文"
 model = "gemini-3.5-flash"
 
 # 自訂詞典：可能出現的專有名詞、品牌名、術語

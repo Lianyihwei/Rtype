@@ -15,7 +15,7 @@ use winit::event_loop::EventLoopProxy;
 use crate::UserEvent;
 
 enum SttMsg {
-    StartSession,
+    StartSession(u64),
     Samples(Vec<f32>),
     EndSession,
     Shutdown,
@@ -78,8 +78,8 @@ impl LiveStt {
     }
 
     /// Call when the user presses the hotkey — prepares a fresh recognition request.
-    pub fn start_session(&self) {
-        let _ = self.tx.send(SttMsg::StartSession);
+    pub fn start_session(&self, session_id: u64) {
+        let _ = self.tx.send(SttMsg::StartSession(session_id));
     }
 
     /// Call when the user releases the hotkey.
@@ -117,13 +117,13 @@ fn stt_thread(
         // Session loop — recognizer is reused, request/task created fresh each session
         'outer: loop {
             // Wait for StartSession (drain any stray messages between sessions)
-            loop {
+            let session_id = loop {
                 match rx.recv() {
-                    Ok(SttMsg::StartSession) => break,
+                    Ok(SttMsg::StartSession(session_id)) => break session_id,
                     Ok(SttMsg::Shutdown) | Err(_) => break 'outer,
                     _ => {} // ignore stale Samples / EndSession
                 }
-            }
+            };
 
             // Fresh request + task for this session
             let request = SFSpeechAudioBufferRecognitionRequest::init(
@@ -140,7 +140,7 @@ fn stt_thread(
                     let transcription = (*result).bestTranscription();
                     let text = transcription.formattedString().to_string();
                     if !text.is_empty() {
-                        let _ = proxy_clone.send_event(UserEvent::LiveText(text));
+                        let _ = proxy_clone.send_event(UserEvent::LiveText(session_id, text));
                     }
                 },
             );
@@ -154,7 +154,7 @@ fn stt_thread(
                     Ok(SttMsg::Samples(samples)) => {
                         feed_samples(&audio_format, &request, &samples, channels);
                     }
-                    Ok(SttMsg::EndSession) | Ok(SttMsg::StartSession) => {
+                    Ok(SttMsg::EndSession) | Ok(SttMsg::StartSession(_)) => {
                         request.endAudio();
                         break;
                     }

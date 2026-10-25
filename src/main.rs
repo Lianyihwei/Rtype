@@ -8,7 +8,9 @@ mod inject;
 mod intent;
 mod live_stt;
 mod prefs;
+mod selection;
 
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 // ── macOS Accessibility framework ───────────────────────────────────────────
@@ -76,7 +78,7 @@ use live_stt::LiveStt;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use winit::application::ApplicationHandler;
-use winit::event::{StartCause, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{
     ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy, OwnedDisplayHandle,
 };
@@ -85,14 +87,16 @@ use winit::window::WindowId;
 #[derive(Debug)]
 enum UserEvent {
     MenuEvent(MenuEvent),
-    HotkeyPressed,
-    HotkeyReleased,
+    HotkeyStarted(hotkey::RecordingMode),
+    HotkeyStopped,
     HotkeyCancelled,
-    LiveText(String),
-    TextReady(String),
-    ActionReady(intent::ActionCommand),
-    ApiError(String),
-    ResetTray,
+    AskPanelDismissed,
+    LiveText(u64, String),
+    TextReady(u64, String),
+    AskReady(u64, Option<String>, String, String),
+    ActionReady(u64, intent::ActionCommand),
+    ApiError(u64, String),
+    ResetTray(u64),
     OpenPrefs,
     ConfigUpdated(config::Config),
 }
@@ -101,6 +105,11 @@ struct App {
     config: config::Config,
     http_client: reqwest::Client,
     recording: Option<audio::Recording>,
+    recording_mode: hotkey::RecordingMode,
+    session_id: u64,
+    selection_context: Option<String>,
+    selection_task: Option<tokio::task::JoinHandle<Option<String>>>,
+    ask_focus: Option<selection::FocusedElement>,
     // Persistent STT controller — created once in resumed(), lives for app lifetime
     live_stt: Option<LiveStt>,
     rt: tokio::runtime::Runtime,
@@ -108,11 +117,14 @@ struct App {
     quit_id: MenuId,
     prefs_id: MenuId,
     proxy: EventLoopProxy<UserEvent>,
+    hotkey_update: Sender<hotkey::ListenerCommand>,
+    queued_config: Option<config::Config>,
     icon_idle: Icon,
     icon_recording: Icon,
     display: OwnedDisplayHandle,
     hud: Option<Hud>,
     hud_state: HudState,
+    hud_cursor: (f32, f32),
     animation_tick: u32,
 }
 
@@ -128,7 +140,7 @@ impl ApplicationHandler<UserEvent> for App {
             let _ = menu.append(&quit_item);
             if let Ok(tray) = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
-                .with_tooltip("Rtype — 按住 RightCmd 錄音")
+                .with_tooltip("Rtype — 按 Fn 開始語音輸入")
                 .with_icon(self.icon_idle.clone())
                 .build()
             {
@@ -163,7 +175,7 @@ impl ApplicationHandler<UserEvent> for App {
         if let StartCause::ResumeTimeReached { .. } = cause {
             if matches!(
                 self.hud_state,
-                HudState::Recording(_) | HudState::Processing
+                HudState::Recording { .. } | HudState::Processing { .. }
             ) {
                 self.animation_tick = self.animation_tick.wrapping_add(1);
                 let state = self.hud_state.clone();
@@ -182,7 +194,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if matches!(
             self.hud_state,
-            HudState::Recording(_) | HudState::Processing
+            HudState::Recording { .. } | HudState::Processing { .. }
         ) {
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(50),
@@ -194,22 +206,32 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::HotkeyPressed => {
-                if self.recording.is_none() {
-                    self.start_recording();
+            UserEvent::HotkeyStarted(mode) => {
+                if self.recording.is_none()
+                    && !matches!(self.hud_state, HudState::Processing { .. })
+                {
+                    self.start_recording(mode);
                 }
             }
 
-            UserEvent::HotkeyReleased => {
+            UserEvent::HotkeyStopped => {
                 if let Some(rec) = self.recording.take() {
+                    let mode = self.recording_mode;
+                    let question = match &self.hud_state {
+                        HudState::Recording { text, .. } => text.clone(),
+                        _ => String::new(),
+                    };
+                    let _ = self
+                        .hotkey_update
+                        .send(hotkey::ListenerCommand::Processing(true));
                     // Signal STT end-of-session (thread stays alive for next session)
                     if let Some(stt) = &self.live_stt {
                         stt.end_session();
                     }
 
-                    self.hud_state = HudState::Processing;
+                    self.hud_state = HudState::Processing { mode };
                     self.animation_tick = 0;
-                    self.set_tooltip("Rtype — ⏳ 處理中");
+                    self.set_tooltip(&format!("Rtype — ⏳ 正在處理：{}", hud::mode_name(mode)));
                     let state = self.hud_state.clone();
                     let tick = self.animation_tick;
                     if let Some(h) = &mut self.hud {
@@ -221,28 +243,75 @@ impl ApplicationHandler<UserEvent> for App {
                             let proxy = self.proxy.clone();
                             let config = self.config.clone();
                             let client = self.http_client.clone();
+                            let mode = self.recording_mode;
+                            let session_id = self.session_id;
+                            let context = self.selection_context.take();
+                            let selection_task = self.selection_task.take();
                             self.rt.spawn(async move {
-                                if config.jarvis_mode {
-                                    match intent::process(&config, &client, &wav).await {
-                                        Ok(intent::IntentResult::Text(text)) => {
-                                            let _ = proxy.send_event(UserEvent::TextReady(text));
-                                        }
-                                        Ok(intent::IntentResult::Action(cmd)) => {
-                                            let _ = proxy.send_event(UserEvent::ActionReady(cmd));
+                                if mode == hotkey::RecordingMode::Ask {
+                                    let context = match selection_task {
+                                        Some(task) => task.await.unwrap_or(None),
+                                        None => context,
+                                    };
+                                    let selected_text = context.clone();
+                                    match gemini::ask(&config, &client, &wav, context).await {
+                                        Ok(text) => {
+                                            let _ = proxy.send_event(UserEvent::AskReady(
+                                                session_id,
+                                                selected_text,
+                                                question,
+                                                text,
+                                            ));
                                         }
                                         Err(e) => {
+                                            let _ = proxy.send_event(UserEvent::ApiError(
+                                                session_id,
+                                                e.to_string(),
+                                            ));
+                                        }
+                                    }
+                                } else if mode == hotkey::RecordingMode::Translate {
+                                    match gemini::translate(&config, &client, &wav).await {
+                                        Ok(text) => {
                                             let _ = proxy
-                                                .send_event(UserEvent::ApiError(e.to_string()));
+                                                .send_event(UserEvent::TextReady(session_id, text));
+                                        }
+                                        Err(e) => {
+                                            let _ = proxy.send_event(UserEvent::ApiError(
+                                                session_id,
+                                                e.to_string(),
+                                            ));
+                                        }
+                                    }
+                                } else if config.jarvis_mode {
+                                    match intent::process(&config, &client, &wav).await {
+                                        Ok(intent::IntentResult::Text(text)) => {
+                                            let _ = proxy
+                                                .send_event(UserEvent::TextReady(session_id, text));
+                                        }
+                                        Ok(intent::IntentResult::Action(cmd)) => {
+                                            let _ = proxy.send_event(UserEvent::ActionReady(
+                                                session_id, cmd,
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            let _ = proxy.send_event(UserEvent::ApiError(
+                                                session_id,
+                                                e.to_string(),
+                                            ));
                                         }
                                     }
                                 } else {
                                     match gemini::transcribe(&config, &client, &wav).await {
                                         Ok(text) => {
-                                            let _ = proxy.send_event(UserEvent::TextReady(text));
+                                            let _ = proxy
+                                                .send_event(UserEvent::TextReady(session_id, text));
                                         }
                                         Err(e) => {
-                                            let _ = proxy
-                                                .send_event(UserEvent::ApiError(e.to_string()));
+                                            let _ = proxy.send_event(UserEvent::ApiError(
+                                                session_id,
+                                                e.to_string(),
+                                            ));
                                         }
                                     }
                                 }
@@ -268,11 +337,23 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     self.finish_hud();
                 }
+                self.selection_context = None;
+                self.selection_task = None;
+                self.ask_focus = None;
             }
 
-            UserEvent::LiveText(text) => {
-                if matches!(&self.hud_state, HudState::Recording(_)) {
-                    self.hud_state = HudState::Recording(text);
+            UserEvent::AskPanelDismissed => {
+                if matches!(self.hud_state, HudState::AskResult { .. }) {
+                    self.finish_hud();
+                }
+            }
+
+            UserEvent::LiveText(session_id, text) => {
+                if session_id != self.session_id {
+                    return;
+                }
+                if let HudState::Recording { mode, .. } = &self.hud_state {
+                    self.hud_state = HudState::Recording { mode: *mode, text };
                     let state = self.hud_state.clone();
                     let tick = self.animation_tick;
                     if let Some(h) = &mut self.hud {
@@ -285,7 +366,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
 
-            UserEvent::TextReady(text) => {
+            UserEvent::TextReady(session_id, text) => {
+                if session_id != self.session_id {
+                    return;
+                }
                 self.finish_hud();
                 if !text.is_empty() {
                     if let Err(e) = inject::paste(&text) {
@@ -294,7 +378,29 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
 
-            UserEvent::ActionReady(cmd) => {
+            UserEvent::AskReady(session_id, selected_text, question, answer) => {
+                if session_id != self.session_id {
+                    return;
+                }
+                self.finish_hud();
+                self.hud_state = HudState::AskResult {
+                    selected_text,
+                    question,
+                    answer,
+                };
+                self.set_tooltip("Rtype — Ask Anything 回答已準備；按 Esc 關閉面板");
+                if let Some(h) = &mut self.hud {
+                    h.show(&self.hud_state, 0, 0.0);
+                }
+                let _ = self
+                    .hotkey_update
+                    .send(hotkey::ListenerCommand::PanelVisible(true));
+            }
+
+            UserEvent::ActionReady(session_id, cmd) => {
+                if session_id != self.session_id {
+                    return;
+                }
                 self.finish_hud();
                 match executor::run(&cmd) {
                     Ok(desc) => eprintln!("⚡ {}", desc),
@@ -305,7 +411,10 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
 
-            UserEvent::ApiError(e) => {
+            UserEvent::ApiError(session_id, e) => {
+                if session_id != self.session_id {
+                    return;
+                }
                 eprintln!("Gemini 錯誤: {}", e);
                 self.finish_hud();
                 self.set_tooltip("Rtype — ❌ 錯誤，請重試");
@@ -314,12 +423,15 @@ impl ApplicationHandler<UserEvent> for App {
                 let proxy = self.proxy.clone();
                 self.rt.spawn(async move {
                     tokio::time::sleep(Duration::from_secs(3)).await;
-                    let _ = proxy.send_event(UserEvent::ResetTray);
+                    let _ = proxy.send_event(UserEvent::ResetTray(session_id));
                 });
             }
 
-            UserEvent::ResetTray => {
-                if self.recording.is_none() {
+            UserEvent::ResetTray(session_id) => {
+                if session_id == self.session_id
+                    && self.recording.is_none()
+                    && !matches!(self.hud_state, HudState::Processing { .. })
+                {
                     self.reset_tray();
                 }
             }
@@ -332,8 +444,17 @@ impl ApplicationHandler<UserEvent> for App {
             }
 
             UserEvent::ConfigUpdated(new_cfg) => {
-                self.config = new_cfg;
-                eprintln!("設定已更新並套用");
+                if self.recording.is_some() || matches!(self.hud_state, HudState::Processing { .. })
+                {
+                    self.queued_config = Some(new_cfg);
+                    eprintln!("設定已儲存，將於本段結束後套用");
+                } else {
+                    self.config = new_cfg;
+                    let _ = self.hotkey_update.send(hotkey::ListenerCommand::Configure(
+                        self.config.hotkey.clone(),
+                    ));
+                    eprintln!("設定已更新並套用");
+                }
             }
 
             UserEvent::MenuEvent(e) => {
@@ -347,23 +468,83 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, _: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
-        if let WindowEvent::RedrawRequested = event {
-            if let Some(h) = &mut self.hud {
-                if h.window.id() == window_id {
+        let Some(scale) = self
+            .hud
+            .as_ref()
+            .filter(|h| h.window.id() == window_id)
+            .map(|h| h.window.scale_factor() as f32)
+        else {
+            return;
+        };
+        match event {
+            WindowEvent::RedrawRequested => {
+                if let Some(h) = &mut self.hud {
                     let state = self.hud_state.clone();
                     let tick = self.animation_tick;
                     h.redraw(&state, tick, 0.0);
                 }
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.hud_cursor = (position.x as f32 / scale, position.y as f32 / scale);
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let (x, y) = self.hud_cursor;
+                if matches!(self.hud_state, HudState::AskResult { .. })
+                    && hud::is_close_button(x, y)
+                {
+                    self.finish_hud();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if matches!(self.hud_state, HudState::AskResult { .. }) {
+                    let dy = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => -y * 28.0,
+                        MouseScrollDelta::PixelDelta(p) => -(p.y as f32 / scale),
+                    };
+                    if let Some(h) = &mut self.hud {
+                        h.scroll(&self.hud_state, dy);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
 
 impl App {
-    fn start_recording(&mut self) {
+    fn start_recording(&mut self, mode: hotkey::RecordingMode) {
+        self.session_id = self.session_id.wrapping_add(1);
+        self.recording_mode = mode;
+        self.selection_context = None;
+        let _ = self
+            .hotkey_update
+            .send(hotkey::ListenerCommand::PanelVisible(false));
+        self.ask_focus = if mode == hotkey::RecordingMode::Ask {
+            selection::focused_element()
+        } else {
+            None
+        };
+        self.selection_task = if mode == hotkey::RecordingMode::Ask {
+            let element = self.ask_focus.clone();
+            Some(self.rt.spawn_blocking(move || match element {
+                Some(element) => {
+                    if selection::is_secure(&element) {
+                        return None;
+                    }
+                    selection::selected_text(&element).or_else(selection::copy_selection)
+                }
+                None => selection::copy_selection(),
+            }))
+        } else {
+            None
+        };
         // Tell the persistent STT thread a new session is starting
         if let Some(stt) = &self.live_stt {
-            stt.start_session();
+            stt.start_session(self.session_id);
         }
 
         // Build audio callback that forwards samples to the STT thread
@@ -377,9 +558,13 @@ impl App {
         match audio::Recording::start(live_cb) {
             Ok(rec) => {
                 self.recording = Some(rec);
-                self.hud_state = HudState::Recording(String::new());
+                self.hud_state = HudState::Recording {
+                    mode,
+                    text: String::new(),
+                };
                 self.set_icon(&self.icon_recording.clone());
-                self.set_tooltip("Rtype — 🔴 錄音中");
+                let mode_label = hud::mode_name(mode);
+                self.set_tooltip(&format!("Rtype — 🔴 錄音中：{mode_label}；再按 Fn 結束"));
                 let state = self.hud_state.clone();
                 let tick = self.animation_tick;
                 if let Some(h) = &mut self.hud {
@@ -392,6 +577,12 @@ impl App {
                 if let Some(stt) = &self.live_stt {
                     stt.end_session();
                 }
+                self.selection_context = None;
+                self.selection_task = None;
+                self.ask_focus = None;
+                let _ = self
+                    .hotkey_update
+                    .send(hotkey::ListenerCommand::RecordingFailed);
             }
         }
     }
@@ -410,15 +601,31 @@ impl App {
 
     fn reset_tray(&self) {
         self.set_icon(&self.icon_idle.clone());
-        self.set_tooltip("Rtype — 按住 RightCmd 錄音");
+        self.set_tooltip("Rtype — 按 Fn 開始語音輸入");
     }
 
     fn finish_hud(&mut self) {
+        self.selection_context = None;
+        self.selection_task = None;
+        self.ask_focus = None;
         self.hud_state = HudState::Hidden;
         if let Some(h) = &mut self.hud {
             h.hide();
         }
         self.reset_tray();
+        let _ = self
+            .hotkey_update
+            .send(hotkey::ListenerCommand::Processing(false));
+        let _ = self
+            .hotkey_update
+            .send(hotkey::ListenerCommand::PanelVisible(false));
+        if let Some(config) = self.queued_config.take() {
+            self.config = config;
+            let _ = self.hotkey_update.send(hotkey::ListenerCommand::Configure(
+                self.config.hotkey.clone(),
+            ));
+            eprintln!("延後設定已套用");
+        }
     }
 }
 
@@ -461,11 +668,15 @@ fn main() -> anyhow::Result<()> {
     }));
 
     let proxy_hk = proxy.clone();
-    hotkey::start_listener(config.hotkey.clone(), move |event| {
+    let hotkey_update = hotkey::start_listener(config.hotkey.clone(), move |event| {
         let user_event = match event {
-            hotkey::HotkeyEvent::Pressed => UserEvent::HotkeyPressed,
-            hotkey::HotkeyEvent::Released => UserEvent::HotkeyReleased,
+            hotkey::HotkeyEvent::Started(mode) => {
+                eprintln!("快捷鍵：Started({mode:?})");
+                UserEvent::HotkeyStarted(mode)
+            }
+            hotkey::HotkeyEvent::Stopped => UserEvent::HotkeyStopped,
             hotkey::HotkeyEvent::Cancelled => UserEvent::HotkeyCancelled,
+            hotkey::HotkeyEvent::Dismissed => UserEvent::AskPanelDismissed,
         };
         let _ = proxy_hk.send_event(user_event);
     });
@@ -479,17 +690,25 @@ fn main() -> anyhow::Result<()> {
             .timeout(Duration::from_secs(15))
             .build()?,
         recording: None,
+        recording_mode: hotkey::RecordingMode::Dictate,
+        session_id: 0,
+        selection_context: None,
+        selection_task: None,
+        ask_focus: None,
         live_stt: None,
         rt: tokio::runtime::Runtime::new()?,
         tray: None,
         quit_id: MenuId::new("placeholder"),
         prefs_id: MenuId::new("placeholder-prefs"),
         proxy,
+        hotkey_update,
+        queued_config: None,
         icon_idle,
         icon_recording,
         display,
         hud: None,
         hud_state: HudState::Hidden,
+        hud_cursor: (0.0, 0.0),
         animation_tick: 0,
     };
 

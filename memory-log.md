@@ -1,5 +1,23 @@
 # Rtype Development Memory Log
 
+## [2026-08-16] 貼上內容變成舊剪貼簿內容 — 已修復並安裝
+
+### 目標與決策
+
+- 使用者回報：如果貼上前剪貼簿裡有複製過文字，語音轉錄貼上時偶爾會貼出「之前複製的舊內容」，不是這次轉錄的文字。
+
+### 驗證結果
+
+- 已確認根因：`inject.rs` 的 `paste()` 流程是「寫入新文字 → 等 50ms → 送 Cmd+V → 等 50ms → 函式結束時 `ClipboardGuard` 立刻還原舊剪貼簿內容」。第二個 50ms 是假設目標 App 這時已經讀完剪貼簿完成貼上，但像 ChatGPT 這種 Electron App 處理按鍵事件較慢，實際讀取剪貼簿的時間點可能晚於我們還原的時間點，導致 App 貼到已經被還原的舊內容。這是機率性的 race condition，能解釋「只有剪貼簿曾經有內容時才會發生」的現象。
+
+### 待處理事項
+
+- 已提出修法：把還原前的等待時間從 50ms 拉長到約 300ms，改動侷限在 `inject.rs` 一行。等使用者核准後才動手（尚未修改任何程式碼）。
+- 已跟使用者說明取捨：`paste()` 的等待是同步阻塞在主執行緒（`std::thread::sleep`），延遲期間 rtype 的事件迴圈（含快捷鍵）會被卡住。等待時間設太長（例如 1000ms）會讓連續快速使用時感覺卡頓。
+- 已執行：使用者確認維持 300ms。`inject.rs` 還原前等待從 50ms 改為 300ms，`cargo build` 通過，`scripts/bundle.sh` 重新編譯安裝到 `/Applications/Rtype.app` 並重啟。
+- 待處理：使用者尚未實際測試新版本是否解決貼到舊剪貼簿內容的問題；也尚未 commit/push 這次的 `inject.rs` 改動。
+- 新狀況：使用者回報按快捷鍵沒反應。已確認 TCC 資料庫查不到 rtype 的「輔助使用」／「輸入監控」授權紀錄。判斷是今天多次用 ad-hoc 簽名（`codesign -s -`）重新編譯安裝，每次簽章識別碼不同，macOS 把它當成不同 App，之前的授權失效。已請使用者到系統設定重新授權「輔助使用」與「輸入監控」給 Rtype，並完全重啟 App。待使用者操作完回報結果。
+
 ## [2026-08-16] ChatGPT App 內語音貼上衝突 — 已改快捷鍵處理
 
 ### 目標與決策
@@ -17,7 +35,11 @@
 - 已建議使用者把 `hotkey` 從 `RightCmd` 換成非 Command 家族的鍵（`RightCtrl`／`RightAlt`／F5–F12），避開衝突。
 - 已排查 Right Control 在本機的衝突風險：沒有 Karabiner／Hammerspoon／BetterTouchTool／Keyboard Maestro 在跑，沒有系統層級按鍵重新對應，目前唯一的全域按鍵監聽是 ChatGPT 的 DoubleCommand（只盯 Command 鍵，跟 Right Ctrl 無關）。Wispr Flow、Typeless 這兩個裝過的語音工具目前沒有常駐執行。
 - 已執行：`~/.config/rtype/config.toml`（使用者本機實際設定，含 API key，不在 git 追蹤範圍）與 `config.toml.example`（repo 內範例檔）的 `hotkey` 都改成 `RightCtrl`。`CHANGELOG.md` 補上條目，commit 並 push 到 GitHub `main`。
-- 待處理：使用者尚未重啟 rtype 套用新快捷鍵、也還沒實際在 ChatGPT App 裡測試新快捷鍵是否真的解決貼上問題。
+- 已重啟 rtype 套用 `RightCtrl`，但使用者回報 MacBook Air 鍵盤沒有實體右 Control 鍵，`RightCtrl` 不可行，需要改選其他鍵。
+- 已確認：`hotkey.rs` 目前只支援單一鍵（修飾鍵或 F 鍵），不支援組合鍵；使用者曾問「右 Cmd + 右 Shift」這種組合鍵，若要做需改 `hotkey.rs` 加組合鍵偵測，範圍較大，尚未決定要不要做。
+- 已排查 Right Option（Right Alt）無已知衝突（無 Karabiner 等重新對應工具、無系統層級綁定、唯一的全域監聽仍是 ChatGPT 的 DoubleCommand，只認 Command 鍵）。
+- 已執行：`~/.config/rtype/config.toml` 與 `config.toml.example` 的 `hotkey` 從 `RightCtrl` 改成 `RightAlt`（因為使用者的 MacBook Air 鍵盤沒有實體右 Control 鍵），已重啟 App。
+- 待處理：`CHANGELOG.md` 上一版寫的是 `RightCtrl`，跟目前 repo 內容（`RightAlt`）不一致，尚未更新說明並重新 commit/push，等使用者確認。實際在 ChatGPT App 測試是否解決貼上問題也還沒做。
 
 ## [2026-08-16] 優化轉錄提示詞（去贅詞、去重複、補標點）
 
