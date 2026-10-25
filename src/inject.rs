@@ -51,6 +51,10 @@ fn paste(text: &str) -> anyhow::Result<()> {
 
 /// Every pasteboard item with all of its types and raw data, so images,
 /// files and rich text survive the paste, not just plain text.
+///
+/// Known limitation: lazily provided (promised) types whose data cannot be
+/// produced immediately make `dataForType` return nil and are skipped, so
+/// they are not restored.
 struct PasteboardSnapshot {
     items: Vec<Vec<(Retained<NSPasteboardType>, Retained<NSData>)>>,
 }
@@ -78,26 +82,36 @@ impl PasteboardSnapshot {
         })
     }
 
-    fn restore(&self) {
+    /// Returns `false` if any type or the final write was rejected, so the
+    /// caller can retry instead of treating a partial restore as success.
+    fn restore(&self) -> bool {
         autoreleasepool(|_| {
             let pasteboard = NSPasteboard::generalPasteboard();
             pasteboard.clearContents();
             if self.items.is_empty() {
-                return;
+                return true;
             }
+            let mut ok = true;
             let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = self
                 .items
                 .iter()
                 .map(|entries| {
                     let item = NSPasteboardItem::new();
                     for (ty, data) in entries {
-                        item.setData_forType(data, ty);
+                        if !item.setData_forType(data, ty) {
+                            eprintln!("剪貼簿還原：寫入型別 {} 失敗", ty);
+                            ok = false;
+                        }
                     }
                     ProtocolObject::from_retained(item)
                 })
                 .collect();
-            pasteboard.writeObjects(&NSArray::from_retained_slice(&objects));
-        });
+            if !pasteboard.writeObjects(&NSArray::from_retained_slice(&objects)) {
+                eprintln!("剪貼簿還原：writeObjects 失敗");
+                ok = false;
+            }
+            ok
+        })
     }
 }
 
@@ -107,6 +121,10 @@ struct ClipboardGuard {
 
 impl Drop for ClipboardGuard {
     fn drop(&mut self) {
-        self.backup.restore();
+        // Retry once from the same snapshot; restore() starts with
+        // clearContents, so a retry never stacks on a half-written board.
+        if !self.backup.restore() && !self.backup.restore() {
+            eprintln!("剪貼簿還原失敗：重試後仍無法寫回原內容");
+        }
     }
 }
