@@ -19,7 +19,7 @@ pub fn paste(text: &str) -> anyhow::Result<()> {
     enigo.key(Key::Meta, Direction::Release)?;
     click_result?;
 
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::thread::sleep(std::time::Duration::from_millis(300));
     Ok(())
     // _guard drops here and restores clipboard
 }
