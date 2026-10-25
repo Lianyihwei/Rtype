@@ -95,8 +95,15 @@ pub fn selected_text(element: &FocusedElement) -> Option<String> {
     unsafe {
         let element_ref = element.0 .0 as AXUIElementRef;
         let selected = copy_attribute(element_ref, "AXSelectedText")?;
-        cf_string(selected.0).filter(|s| !s.trim().is_empty())
+        cf_string(selected.0)
+            .filter(|s| !s.trim().is_empty())
+            .map(limit_selection)
     }
+}
+
+/// Cap selection context at SELECTION_MAX_CHARS for both read paths.
+fn limit_selection(text: String) -> String {
+    text.chars().take(SELECTION_MAX_CHARS).collect()
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -161,8 +168,7 @@ pub fn copy_selection() -> Option<String> {
         }
     }
 
-    let text = copied.filter(|s| !s.trim().is_empty())?;
-    Some(text.chars().take(SELECTION_MAX_CHARS).collect())
+    copied.filter(|s| !s.trim().is_empty()).map(limit_selection)
 }
 
 fn wait_for_hotkey_release() -> Option<()> {
@@ -231,4 +237,21 @@ unsafe fn cf_string(value: CFTypeRef) -> Option<String> {
     }
     let len = buffer.iter().position(|b| *b == 0)?;
     String::from_utf8(buffer[..len].to_vec()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limit_selection_caps_by_chars_not_bytes() {
+        let long = "字".repeat(SELECTION_MAX_CHARS + 5);
+        let limited = limit_selection(long);
+        assert_eq!(limited.chars().count(), SELECTION_MAX_CHARS);
+    }
+
+    #[test]
+    fn limit_selection_keeps_short_text() {
+        assert_eq!(limit_selection("hello".into()), "hello");
+    }
 }
