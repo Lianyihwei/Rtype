@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 
+// Shortcuts are fixed to the Fn family. A legacy `hotkey` key in old
+// config files is ignored on load and dropped on the next save.
 #[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Config {
     pub api_key: String,
-    pub hotkey: String,
     #[serde(default = "default_translate_language")]
     pub translate_language: String,
     pub model: String,
@@ -113,6 +114,20 @@ system = "s"
         let cfg: Config = toml::from_str(LEGACY).unwrap();
         let again: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
         assert_eq!(again.translate_language, cfg.translate_language);
-        assert_eq!(again.hotkey, cfg.hotkey);
+    }
+
+    #[test]
+    fn legacy_custom_hotkey_still_loads() {
+        for key in ["RightCtrl", "RightCmd", "RightAlt", "F5", "F12", "Unknown"] {
+            let toml = LEGACY.replace("hotkey = \"Fn\"", &format!("hotkey = \"{key}\""));
+            let cfg: Config = toml::from_str(&toml).unwrap();
+            assert_eq!(cfg.model, "gemini-test");
+        }
+    }
+
+    #[test]
+    fn saved_config_drops_legacy_hotkey() {
+        let cfg: Config = toml::from_str(&LEGACY.replace("\"Fn\"", "\"RightCtrl\"")).unwrap();
+        assert!(!toml::to_string_pretty(&cfg).unwrap().contains("hotkey"));
     }
 }

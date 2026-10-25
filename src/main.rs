@@ -460,9 +460,6 @@ impl ApplicationHandler<UserEvent> for App {
                     eprintln!("設定已儲存，將於本段結束後套用");
                 } else {
                     self.config = new_cfg;
-                    let _ = self.hotkey_update.send(hotkey::ListenerCommand::Configure(
-                        self.config.hotkey.clone(),
-                    ));
                     eprintln!("設定已更新並套用");
                 }
             }
@@ -631,9 +628,6 @@ impl App {
             .send(hotkey::ListenerCommand::PanelVisible(false));
         if let Some(config) = self.queued_config.take() {
             self.config = config;
-            let _ = self.hotkey_update.send(hotkey::ListenerCommand::Configure(
-                self.config.hotkey.clone(),
-            ));
             eprintln!("延後設定已套用");
         }
     }
@@ -678,7 +672,7 @@ fn main() -> anyhow::Result<()> {
     }));
 
     let proxy_hk = proxy.clone();
-    let hotkey_update = hotkey::start_listener(config.hotkey.clone(), move |event| {
+    let hotkey_update = hotkey::start_listener(move |event| {
         let user_event = match event {
             hotkey::HotkeyEvent::Started(mode) => {
                 eprintln!("快捷鍵：Started({mode:?})");

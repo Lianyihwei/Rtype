@@ -1,5 +1,7 @@
 api_key = "your-gemini-api-key-here"
-hotkey = "RightAlt"
+# 快捷鍵固定為 Fn 系列，不可設定：
+# Fn 語音輸入、Fn+左Shift 翻譯、Fn+Space 問答、Esc 取消
+# 舊設定檔若仍有 hotkey 欄位（如 "RightCtrl"），載入時會忽略並一律使用 Fn
 translate_language = "繁體中文"
 model = "gemini-3.5-flash"
 

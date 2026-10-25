@@ -3,7 +3,7 @@
 use objc2::rc::Retained;
 use objc2::{msg_send, MainThreadOnly};
 use objc2_app_kit::{
-    NSAlert, NSButton, NSMenu, NSMenuItem, NSPopUpButton, NSSecureTextField, NSTextField, NSView,
+    NSAlert, NSButton, NSMenu, NSMenuItem, NSSecureTextField, NSTextField, NSView,
 };
 use objc2_foundation::{MainThreadMarker, NSRect, NSString};
 use winit::event_loop::EventLoopProxy;
@@ -11,20 +11,7 @@ use winit::event_loop::EventLoopProxy;
 use crate::config::Config;
 use crate::UserEvent;
 
-const HOTKEY_OPTIONS: &[&str] = &[
-    "RightCmd",
-    "RightCtrl",
-    "RightAlt",
-    "Fn",
-    "F5",
-    "F6",
-    "F7",
-    "F8",
-    "F9",
-    "F10",
-    "F11",
-    "F12",
-];
+const HOTKEY_INFO: &str = "Fn 語音輸入｜Fn+左Shift 翻譯\nFn+Space 問答｜Esc 取消";
 
 // ── Layout helpers ────────────────────────────────────────────────────────────
 
@@ -156,18 +143,16 @@ unsafe fn open_inner(proxy: &EventLoopProxy<UserEvent>, config: &Config, mtm: Ma
     let model_fld = fld(&config.model, "", 94.0, mtm);
     add!(model_fld);
 
-    // Hotkey — NSPopUpButton (dropdown) instead of free-text field
+    // Shortcuts are fixed to the Fn family; show them read-only.
     add!(lbl("快捷鍵：", 64.0, mtm));
-    let hk_popup: Retained<NSPopUpButton> = msg_send![
-        NSPopUpButton::alloc(mtm),
-        initWithFrame: r(98.0, 60.0, 302.0, 26.0),
-        pullsDown: false
-    ];
-    for opt in HOTKEY_OPTIONS {
-        let _: () = msg_send![&*hk_popup, addItemWithTitle: &*NSString::from_str(opt)];
-    }
-    let _: () = msg_send![&*hk_popup, selectItemWithTitle: &*NSString::from_str(&config.hotkey)];
-    add!(hk_popup);
+    let hk_info: Retained<NSTextField> =
+        msg_send![NSTextField::alloc(mtm), initWithFrame: r(98.0, 54.0, 302.0, 32.0)];
+    let _: () = msg_send![&*hk_info, setStringValue: &*NSString::from_str(HOTKEY_INFO)];
+    let _: () = msg_send![&*hk_info, setBezeled: false];
+    let _: () = msg_send![&*hk_info, setDrawsBackground: false];
+    let _: () = msg_send![&*hk_info, setEditable: false];
+    let _: () = msg_send![&*hk_info, setSelectable: false];
+    add!(hk_info);
 
     add!(lbl("翻譯語言：", 34.0, mtm));
     let translate_fld = fld(&config.translate_language, "繁體中文", 32.0, mtm);
@@ -200,8 +185,6 @@ unsafe fn open_inner(proxy: &EventLoopProxy<UserEvent>, config: &Config, mtm: Ma
     let api_key = str_val(api_fld.as_ref());
     let model = str_val(model_fld.as_ref());
     let translate_language = str_val(translate_fld.as_ref());
-    let hotkey: Retained<NSString> = msg_send![&*hk_popup, titleOfSelectedItem];
-    let hotkey = hotkey.to_string();
     let vocabulary = str_val(vocab_fld.as_ref())
         .split(',')
         .map(|s| s.trim().to_string())
@@ -213,7 +196,6 @@ unsafe fn open_inner(proxy: &EventLoopProxy<UserEvent>, config: &Config, mtm: Ma
     let new_cfg = Config {
         api_key,
         model,
-        hotkey,
         translate_language,
         vocabulary,
         jarvis_mode,

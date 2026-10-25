@@ -1,9 +1,7 @@
-use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::{mpsc, Mutex};
 
 pub enum ListenerCommand {
-    Configure(String),
     Processing(bool),
     PanelVisible(bool),
     RecordingFailed,
@@ -61,19 +59,9 @@ extern "C" {
     static kCFRunLoopDefaultMode: Ref;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Key {
-    Modifier(i64),
-    Regular(i64),
-}
-
 /// Hotkey state machine. Pure Rust, no FFI, so transitions are unit-testable.
 #[derive(Debug)]
 struct State {
-    key: Key,
-    fn_enabled: bool,
-    held: bool,
-    physical_keys: HashSet<i64>,
     fn_down: bool,
     fn_eligible: bool,
     left_shift_down: bool,
@@ -102,12 +90,8 @@ impl Outcome {
 }
 
 impl State {
-    fn new(hotkey: &str) -> Self {
+    fn new() -> Self {
         Self {
-            key: parse(hotkey),
-            fn_enabled: hotkey == "Fn",
-            held: false,
-            physical_keys: HashSet::new(),
             fn_down: false,
             fn_eligible: false,
             left_shift_down: false,
@@ -118,18 +102,6 @@ impl State {
             processing: false,
             panel_visible: false,
         }
-    }
-
-    fn configure(&mut self, new_key: &str) {
-        let parsed_key = parse(new_key);
-        let code = match parsed_key {
-            Key::Modifier(code) | Key::Regular(code) => code,
-        };
-        self.held = self.physical_keys.contains(&code);
-        self.key = parsed_key;
-        self.fn_enabled = new_key == "Fn";
-        self.fn_eligible = false;
-        self.recording = 0;
     }
 
     fn recording_failed(&mut self) {
@@ -143,17 +115,6 @@ impl State {
     fn step(&mut self, typ: u32, k: i64, flags: u64) -> Outcome {
         use std::mem::replace;
 
-        if matches!(k, 54 | 61 | 62 | 96 | 97 | 98 | 100 | 101 | 103 | 109 | 111) {
-            if typ == FLAGS && matches!(k, 54 | 61 | 62) {
-                if !self.physical_keys.remove(&k) {
-                    self.physical_keys.insert(k);
-                }
-            } else if typ == DOWN {
-                self.physical_keys.insert(k);
-            } else if typ == UP {
-                self.physical_keys.remove(&k);
-            }
-        }
         if k == SHIFT && typ == FLAGS {
             self.left_shift_down = !self.left_shift_down;
         } else if k == RIGHT_SHIFT && typ == FLAGS {
@@ -177,9 +138,8 @@ impl State {
             let is_down = flags & FN_FLAG != 0;
             let was = replace(&mut self.fn_down, is_down);
             if is_down && !was {
-                let enabled = self.fn_enabled;
-                self.fn_eligible = !processing && enabled;
-                if processing || !enabled {
+                self.fn_eligible = !processing;
+                if processing {
                     return Outcome::pass(None);
                 }
                 if replace(&mut self.recording, 0) != 0 {
@@ -195,12 +155,7 @@ impl State {
             } else if !is_down && was {
                 let eligible = replace(&mut self.fn_eligible, false);
                 let suppressed = replace(&mut self.suppress_fn_up, false);
-                if !processing
-                    && self.fn_enabled
-                    && self.recording == 0
-                    && eligible
-                    && !suppressed
-                {
+                if !processing && self.recording == 0 && eligible && !suppressed {
                     self.recording = mode_num(RecordingMode::Dictate);
                     return Outcome::pass(Some(HotkeyEvent::Started(RecordingMode::Dictate)));
                 }
@@ -219,21 +174,9 @@ impl State {
             };
         }
         if processing {
-            match self.key {
-                Key::Modifier(code) if k == code && typ == FLAGS => {
-                    self.held = !self.held;
-                }
-                Key::Regular(code) if k == code && typ == DOWN => {
-                    self.held = true;
-                }
-                Key::Regular(code) if k == code && typ == UP => {
-                    self.held = false;
-                }
-                _ => {}
-            }
             return Outcome::pass(None);
         }
-        if self.fn_enabled && self.fn_eligible && self.fn_down && self.recording == 0 {
+        if self.fn_eligible && self.fn_down && self.recording == 0 {
             let mode = if k == SPACE && typ == DOWN {
                 Some(RecordingMode::Ask)
             } else if k == SHIFT && typ == FLAGS && self.left_shift_down && flags & FN_FLAG != 0 {
@@ -252,34 +195,7 @@ impl State {
                 };
             }
         }
-        // Preserve legacy hold-to-talk custom shortcuts.
-        let pressed = match self.key {
-            Key::Modifier(code) => {
-                if k == code && typ == FLAGS {
-                    !self.held
-                } else {
-                    return Outcome::pass(None);
-                }
-            }
-            Key::Regular(code) => {
-                if k == code && typ == DOWN {
-                    true
-                } else if k == code && typ == UP {
-                    false
-                } else {
-                    return Outcome::pass(None);
-                }
-            }
-        };
-        let old = replace(&mut self.held, pressed);
-        if pressed && !old && self.recording == 0 {
-            self.recording = mode_num(RecordingMode::Dictate);
-            Outcome::pass(Some(HotkeyEvent::Started(RecordingMode::Dictate)))
-        } else if !pressed && old && replace(&mut self.recording, 0) != 0 {
-            Outcome::pass(Some(HotkeyEvent::Stopped))
-        } else {
-            Outcome::pass(None)
-        }
+        Outcome::pass(None)
     }
 }
 
@@ -318,25 +234,7 @@ fn mode_num(m: RecordingMode) -> u8 {
         RecordingMode::Ask => 3,
     }
 }
-fn parse(s: &str) -> Key {
-    match s {
-        "RightCmd" => Key::Modifier(54),
-        "RightCtrl" => Key::Modifier(62),
-        "RightAlt" => Key::Modifier(61),
-        "F5" => Key::Regular(96),
-        "F6" => Key::Regular(97),
-        "F7" => Key::Regular(98),
-        "F8" => Key::Regular(100),
-        "F9" => Key::Regular(101),
-        "F10" => Key::Regular(109),
-        "F11" => Key::Regular(103),
-        "F12" => Key::Regular(111),
-        "Fn" => Key::Regular(-1),
-        _ => Key::Regular(96),
-    }
-}
 pub fn start_listener(
-    hotkey: String,
     on_event: impl Fn(HotkeyEvent) + Send + Sync + 'static,
 ) -> mpsc::Sender<ListenerCommand> {
     let (update_tx, update_rx) = mpsc::channel::<ListenerCommand>();
@@ -344,7 +242,7 @@ pub fn start_listener(
         .name("hotkey".into())
         .spawn(move || unsafe {
             let ctx = Box::new(Ctx {
-                state: Mutex::new(State::new(&hotkey)),
+                state: Mutex::new(State::new()),
                 tap: std::ptr::null(),
                 callback: Box::new(on_event),
             });
@@ -364,7 +262,6 @@ pub fn start_listener(
                 while let Ok(command) = update_rx.try_recv() {
                     let mut state = (*p).state.lock().unwrap();
                     match command {
-                        ListenerCommand::Configure(new_key) => state.configure(&new_key),
                         ListenerCommand::Processing(busy) => state.processing = busy,
                         ListenerCommand::PanelVisible(visible) => state.panel_visible = visible,
                         ListenerCommand::RecordingFailed => state.recording_failed(),
@@ -382,7 +279,6 @@ mod tests {
     use super::*;
 
     const ESC: i64 = 53;
-    const RIGHT_CTRL: i64 = 62;
 
     fn fn_down(s: &mut State) -> Outcome {
         s.step(FLAGS, FN, FN_FLAG)
@@ -396,14 +292,14 @@ mod tests {
 
     #[test]
     fn fn_tap_starts_dictate_on_release() {
-        let mut s = State::new("Fn");
+        let mut s = State::new();
         assert_eq!(fn_down(&mut s), Outcome::pass(None));
         assert_eq!(fn_up(&mut s), started(RecordingMode::Dictate));
     }
 
     #[test]
     fn second_fn_press_stops_and_its_release_is_ignored() {
-        let mut s = State::new("Fn");
+        let mut s = State::new();
         fn_down(&mut s);
         fn_up(&mut s);
         assert_eq!(fn_down(&mut s), Outcome::pass(Some(HotkeyEvent::Stopped)));
@@ -413,7 +309,7 @@ mod tests {
 
     #[test]
     fn fn_space_starts_ask_and_swallows_whole_space_press() {
-        let mut s = State::new("Fn");
+        let mut s = State::new();
         fn_down(&mut s);
         assert_eq!(
             s.step(DOWN, SPACE, FN_FLAG),
@@ -436,7 +332,7 @@ mod tests {
 
     #[test]
     fn fn_then_left_shift_starts_translate() {
-        let mut s = State::new("Fn");
+        let mut s = State::new();
         fn_down(&mut s);
         assert_eq!(
             s.step(FLAGS, SHIFT, FN_FLAG | SHIFT_FLAG),
@@ -447,7 +343,7 @@ mod tests {
 
     #[test]
     fn left_shift_then_fn_starts_translate() {
-        let mut s = State::new("Fn");
+        let mut s = State::new();
         s.step(FLAGS, SHIFT, SHIFT_FLAG);
         assert_eq!(
             s.step(FLAGS, FN, FN_FLAG | SHIFT_FLAG),
@@ -457,14 +353,14 @@ mod tests {
 
     #[test]
     fn right_shift_then_fn_does_not_translate() {
-        let mut s = State::new("Fn");
+        let mut s = State::new();
         s.step(FLAGS, RIGHT_SHIFT, SHIFT_FLAG);
         assert_eq!(s.step(FLAGS, FN, FN_FLAG | SHIFT_FLAG), Outcome::pass(None));
     }
 
     #[test]
     fn esc_cancels_recording() {
-        let mut s = State::new("Fn");
+        let mut s = State::new();
         fn_down(&mut s);
         fn_up(&mut s);
         assert_eq!(
@@ -476,7 +372,7 @@ mod tests {
 
     #[test]
     fn esc_dismisses_visible_panel_once() {
-        let mut s = State::new("Fn");
+        let mut s = State::new();
         s.panel_visible = true;
         assert_eq!(
             s.step(DOWN, ESC, 0),
@@ -487,7 +383,7 @@ mod tests {
 
     #[test]
     fn esc_during_fn_hold_suppresses_dictate_on_release() {
-        let mut s = State::new("Fn");
+        let mut s = State::new();
         fn_down(&mut s);
         s.step(DOWN, ESC, FN_FLAG);
         assert_eq!(fn_up(&mut s), Outcome::pass(None));
@@ -495,49 +391,26 @@ mod tests {
 
     #[test]
     fn processing_ignores_fn() {
-        let mut s = State::new("Fn");
+        let mut s = State::new();
         s.processing = true;
         assert_eq!(fn_down(&mut s), Outcome::pass(None));
         assert_eq!(fn_up(&mut s), Outcome::pass(None));
     }
 
     #[test]
-    fn fn_disabled_for_custom_hotkey() {
-        let mut s = State::new("RightCtrl");
-        assert_eq!(fn_down(&mut s), Outcome::pass(None));
-        assert_eq!(fn_up(&mut s), Outcome::pass(None));
-    }
-
-    #[test]
-    fn legacy_modifier_is_hold_to_talk() {
-        let mut s = State::new("RightCtrl");
-        assert_eq!(s.step(FLAGS, RIGHT_CTRL, 0), started(RecordingMode::Dictate));
-        assert_eq!(
-            s.step(FLAGS, RIGHT_CTRL, 0),
-            Outcome::pass(Some(HotkeyEvent::Stopped))
-        );
-    }
-
-    #[test]
-    fn legacy_regular_key_is_hold_to_talk() {
-        let mut s = State::new("F5");
-        assert_eq!(s.step(DOWN, 96, 0), started(RecordingMode::Dictate));
-        assert_eq!(s.step(UP, 96, 0), Outcome::pass(Some(HotkeyEvent::Stopped)));
-    }
-
-    #[test]
-    fn configure_while_key_physically_held_does_not_start_on_release() {
-        let mut s = State::new("Fn");
-        s.step(FLAGS, RIGHT_CTRL, 0); // RightCtrl now physically down
-        s.configure("RightCtrl");
-        assert!(s.held);
-        assert!(!s.fn_enabled);
-        assert_eq!(s.step(FLAGS, RIGHT_CTRL, 0), Outcome::pass(None));
+    fn former_custom_hotkeys_are_ignored() {
+        let mut s = State::new();
+        // RightCtrl (modifier) and F5 (regular key) no longer start recording.
+        assert_eq!(s.step(FLAGS, 62, 0), Outcome::pass(None));
+        assert_eq!(s.step(FLAGS, 62, 0), Outcome::pass(None));
+        assert_eq!(s.step(DOWN, 96, 0), Outcome::pass(None));
+        assert_eq!(s.step(UP, 96, 0), Outcome::pass(None));
+        assert_eq!(s.recording, 0);
     }
 
     #[test]
     fn recording_failed_resets_state() {
-        let mut s = State::new("Fn");
+        let mut s = State::new();
         fn_down(&mut s);
         fn_up(&mut s);
         s.processing = true;
