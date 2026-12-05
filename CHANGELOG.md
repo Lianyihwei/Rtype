@@ -1,3 +1,7 @@
+## [2026-12-05]
+- 新增 README 與 MIT 授權（著作權人 Yihwei Lian）。
+- 從預設分支移除開發筆記 memory-log.md。
+
 ## [2026-10-25]
 - 移除自訂快捷鍵（RightCmd／RightCtrl／RightAlt／F5–F12 的按住說話），只保留 Fn 系列：Fn 語音輸入、Fn+左Shift 翻譯、Fn+Space 問答、Esc 取消。
 - 偏好設定的快捷鍵下拉選單改為唯讀說明。
